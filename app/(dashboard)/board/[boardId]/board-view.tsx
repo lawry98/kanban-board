@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { DragDropContext, type DropResult, type ResponderProvided } from '@hello-pangea/dnd';
 import { Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
@@ -16,6 +16,7 @@ import {
   findTaskPlacement,
   isSamePlacement,
   useBoardContext,
+  type PendingMove,
 } from '@/contexts/board-context';
 import { useRealtime } from '@/hooks/use-realtime';
 import { focusById, taskCardId } from '@/lib/dom-ids';
@@ -26,19 +27,12 @@ import {
   announceDragUpdate,
 } from '@/lib/drag-announcements';
 import { moveTask } from '@/app/actions/task-actions';
-import type { BoardAction, BoardWithDetails, TaskPlacement, TaskWithAssignee } from '@/types';
+import type { BoardAction, BoardWithDetails, TaskWithAssignee } from '@/types';
 
 interface BoardViewProps {
   board: BoardWithDetails;
   currentUserId: string;
   userRole: 'OWNER' | 'EDITOR' | 'VIEWER';
-}
-
-/** A drop whose save has not settled: where it took the card from, and where it put it. */
-interface PendingMove {
-  taskId: string;
-  from: TaskPlacement;
-  to: TaskPlacement;
 }
 
 /** Takes a settled drop off the list; returns the same card's next unsettled one, if any. */
@@ -49,11 +43,9 @@ function settleMove(pendingMoves: PendingMove[], settled: PendingMove): PendingM
 }
 
 function BoardContent() {
-  const { state, dispatch, board, canEdit, isOwner } = useBoardContext();
+  const { state, dispatch, pendingMovesRef, board, canEdit, isOwner } = useBoardContext();
   const [selectedTask, setSelectedTask] = useState<TaskWithAssignee | null>(null);
   const [activityOpen, setActivityOpen] = useState(false);
-  // Unsettled drops, oldest first. Only event handlers read it, so it needs no re-render.
-  const pendingMovesRef = useRef<PendingMove[]>([]);
 
   // Drives the first-run coaching hint: a board with columns but no tasks yet.
   const taskCount = state.columns.reduce((sum, col) => sum + col.tasks.length, 0);

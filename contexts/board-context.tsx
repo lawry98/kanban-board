@@ -1,6 +1,15 @@
 'use client';
 
-import { createContext, useContext, useMemo, useReducer, type Dispatch } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useReducer,
+  useRef,
+  type Dispatch,
+  type RefObject,
+} from 'react';
 
 import type {
   BoardState,
@@ -13,9 +22,18 @@ import type {
   TaskWithAssignee,
 } from '@/types';
 
+/** A drop whose save has not settled: where it took the card from, and where it put it. */
+export interface PendingMove {
+  taskId: string;
+  from: TaskPlacement;
+  to: TaskPlacement;
+}
+
 interface BoardContextValue {
   state: BoardState;
   dispatch: Dispatch<BoardAction>;
+  /** Unsettled drops, oldest first. Never read during render, so it is not state. */
+  pendingMovesRef: RefObject<PendingMove[]>;
   /**
    * The server snapshot the reducer was seeded from. Realtime does not keep it
    * current (a `revalidatePath` may refresh it, but the reducer is never
@@ -76,6 +94,30 @@ export function isSamePlacement(a: TaskPlacement, b: TaskPlacement): boolean {
     a.position === b.position &&
     timestamp(a.updatedAt) === timestamp(b.updatedAt)
   );
+}
+
+/**
+ * An edit answers with the whole stored row. Server Actions run one at a time, so if it does
+ * while a drop of that card is still saving, the row's placement is from before the drop.
+ * Applying it would take the card out of its dropped slot, or leave it there with the old
+ * `position`, and a move that then succeeds would not correct either. So the card keeps its
+ * placement, and the stored one becomes where the oldest unsettled drop goes back to if it
+ * fails. `updatedAt` is held back with it: a newer one at the dropped slot would tell
+ * `REVERT_MOVE` that the move was stored.
+ */
+function holdPlacement(action: BoardAction, pendingMoves: readonly PendingMove[]): BoardAction {
+  if (action.type !== 'UPDATE_TASK') return action;
+  const move = pendingMoves.find(({ taskId }) => taskId === action.payload.id);
+  if (!move) return action;
+  const { from } = move;
+  const {
+    columnId = from.columnId,
+    position = from.position,
+    updatedAt = from.updatedAt,
+    ...edit
+  } = action.payload;
+  move.from = { columnId, index: from.index, position, updatedAt };
+  return { type: 'UPDATE_TASK', payload: edit };
 }
 
 /**
@@ -465,11 +507,15 @@ interface BoardProviderProps {
 }
 
 export function BoardProvider({ children, board, currentUserId, userRole }: BoardProviderProps) {
-  const [state, dispatch] = useReducer(boardReducer, {
+  const [state, dispatchToReducer] = useReducer(boardReducer, {
     meta: { title: board.title, description: board.description },
     columns: board.columns,
     members: board.members,
   });
+  const pendingMovesRef = useRef<PendingMove[]>([]);
+  const dispatch = useCallback((action: BoardAction) => {
+    dispatchToReducer(holdPlacement(action, pendingMovesRef.current));
+  }, []);
 
   // Derive the current user's role from live membership so a role change pushed
   // over realtime takes effect without a reload — e.g. a demotion to VIEWER
@@ -484,8 +530,8 @@ export function BoardProvider({ children, board, currentUserId, userRole }: Boar
   // every column and every card would re-render on every dispatch regardless
   // of `React.memo`.
   const value = useMemo<BoardContextValue>(
-    () => ({ state, dispatch, board, currentUserId, canEdit, isOwner }),
-    [state, board, currentUserId, canEdit, isOwner],
+    () => ({ state, dispatch, pendingMovesRef, board, currentUserId, canEdit, isOwner }),
+    [state, dispatch, board, currentUserId, canEdit, isOwner],
   );
 
   return <BoardContext.Provider value={value}>{children}</BoardContext.Provider>;

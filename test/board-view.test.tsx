@@ -1,6 +1,7 @@
 import type { ComponentProps } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import type * as Dnd from '@hello-pangea/dnd';
 import { toast } from 'sonner';
 
@@ -39,7 +40,7 @@ vi.mock('@/app/actions/column-actions', () => ({
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 import { BoardView } from '@/app/(dashboard)/board/[boardId]/board-view';
-import { moveTask } from '@/app/actions/task-actions';
+import { moveTask, updateTask } from '@/app/actions/task-actions';
 import { useRealtime } from '@/hooks/use-realtime';
 import { taskCardId } from '@/lib/dom-ids';
 import { DRAG_HANDLE_INSTRUCTIONS } from '@/lib/drag-announcements';
@@ -610,6 +611,167 @@ describe('BoardView failed move', () => {
       await second.returnError();
       await third.returnError();
       expect(layout()).toEqual({ todo: ['1', '2', '3'], doing: ['4'] });
+    });
+  });
+
+  describe('when an edit of the card answers while its move is saving', () => {
+    const moves = [
+      {
+        name: 'same-column',
+        to: ['todo', 2] as [string, number],
+        moved: { todo: ['2', '3', '1'], doing: ['4'] },
+      },
+      {
+        name: 'cross-column',
+        to: ['doing', 1] as [string, number],
+        moved: { todo: ['2', '3'], doing: ['4', '1'] },
+      },
+    ];
+
+    /** What updateTask returns: the whole stored row, so by default where it was before the drag. */
+    function editedRow(stored: Partial<TaskWithAssignee> = {}): TaskWithAssignee {
+      return { ...makeTask('1', 'todo', 'Renamed', 1000), updatedAt: LATER, ...stored };
+    }
+
+    function answerEdit(stored?: Partial<TaskWithAssignee>) {
+      dispatch({ type: 'UPDATE_TASK', payload: editedRow(stored) });
+    }
+
+    /**
+     * Adding a card re-sorts its column by position, so this exposes a card that is in the
+     * right slot with a `position` that says otherwise.
+     */
+    function addLastCard(columnId: string) {
+      dispatch({ type: 'ADD_TASK', payload: makeTask('5', columnId, 'Five', 9000) });
+    }
+
+    function expectRenamed() {
+      expect(screen.getByRole('button', { name: 'Renamed' })).toHaveAttribute(
+        'id',
+        taskCardId('1'),
+      );
+    }
+
+    describe.each(moves)('$name', ({ to, moved }) => {
+      it.each(['returnError', 'reject'] as const)(
+        'puts the card back, edit included, when the move fails (%s)',
+        async (fail) => {
+          renderBoard(serverColumns());
+          const save = drag('1', ['todo', 0], to);
+          answerEdit();
+          expect(layout()).toEqual(moved);
+
+          await save[fail]();
+
+          expect(layout()).toEqual({ todo: ['1', '2', '3'], doing: ['4'] });
+          expectRenamed();
+          addLastCard('todo');
+          expect(layout()).toEqual({ todo: ['1', '2', '3', '5'], doing: ['4'] });
+        },
+      );
+
+      it('keeps the card where it was dropped when the move succeeds', async () => {
+        renderBoard(serverColumns());
+        const save = drag('1', ['todo', 0], to);
+        answerEdit();
+        await save.succeed();
+
+        expect(layout()).toEqual(moved);
+        expectRenamed();
+        addLastCard(to[0]);
+        expect(layout()).toEqual({ ...moved, [to[0]]: [...moved[to[0] as 'todo'], '5'] });
+      });
+    });
+
+    it('covers the real path: save in the dialog, close it, then drag', async () => {
+      const user = userEvent.setup();
+      let answer!: (result: Awaited<ReturnType<typeof updateTask>>) => void;
+      vi.mocked(updateTask).mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+      renderBoard(serverColumns());
+      await user.click(screen.getByRole('button', { name: 'One' }));
+      const title = screen.getByDisplayValue('One');
+      await user.clear(title);
+      await user.type(title, 'Renamed');
+      await user.click(screen.getByRole('button', { name: 'Save changes' }));
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+      const save = drag('1', ['todo', 0], ['todo', 2]);
+      await act(async () => answer({ data: editedRow() }));
+      expect(layout()).toEqual({ todo: ['2', '3', '1'], doing: ['4'] });
+      await save.returnError();
+
+      expect(layout()).toEqual({ todo: ['1', '2', '3'], doing: ['4'] });
+      expectRenamed();
+    });
+
+    describe('and the stored row had changed place too', () => {
+      it.each([
+        {
+          name: 'the edit itself changed the column',
+          stored: { columnId: 'doing', position: 2000 },
+          back: { todo: ['2', '3'], doing: ['4', '1'] },
+        },
+        {
+          name: 'a collaborator had reordered the column',
+          stored: { position: 2500 },
+          back: { todo: ['2', '1', '3'], doing: ['4'] },
+        },
+      ])('goes to the stored slot only if the move fails: $name', async ({ stored, back }) => {
+        const { unmount } = renderBoard(serverColumns());
+        const succeeding = drag('1', ['todo', 0], ['todo', 2]);
+        answerEdit(stored);
+        await succeeding.succeed();
+        expect(layout()).toEqual({ todo: ['2', '3', '1'], doing: ['4'] });
+        unmount();
+
+        renderBoard(serverColumns());
+        const failing = drag('1', ['todo', 0], ['todo', 2]);
+        answerEdit(stored);
+        await failing.returnError();
+        expect(layout()).toEqual(back);
+      });
+    });
+
+    it('goes back to the original slot when the card was dragged twice and both saves fail', async () => {
+      renderBoard(serverColumns());
+      const first = drag('1', ['todo', 0], ['doing', 1]);
+      const second = drag('1', ['doing', 1], ['doing', 0]);
+      answerEdit();
+      expect(layout()).toEqual({ todo: ['2', '3'], doing: ['1', '4'] });
+
+      await first.returnError();
+      await second.returnError();
+
+      expect(layout()).toEqual({ todo: ['1', '2', '3'], doing: ['4'] });
+      expectRenamed();
+    });
+
+    it('goes back to the first drop when the edit was saved between two drags', async () => {
+      // The server steps by 1000 at the end of a column and the client by 1, so the stored
+      // position of the first drop is not the one the client gave it.
+      renderBoard(serverColumns());
+      const first = drag('1', ['todo', 0], ['todo', 2]);
+      const second = drag('1', ['todo', 2], ['doing', 0]);
+      await first.succeed();
+      answerEdit({ position: 4000 });
+      expect(layout()).toEqual({ todo: ['2', '3'], doing: ['1', '4'] });
+
+      await second.returnError();
+
+      expect(layout()).toEqual({ todo: ['2', '3', '1'], doing: ['4'] });
+    });
+
+    it('still relocates a card whose own moves have all settled', async () => {
+      renderBoard(serverColumns());
+      const settled = drag('1', ['todo', 0], ['todo', 2]);
+      await settled.succeed();
+      const other = drag('2', ['todo', 0], ['todo', 1]);
+
+      answerEdit({ columnId: 'doing', position: 2000 });
+
+      expect(layout()).toEqual({ todo: ['3', '2'], doing: ['4', '1'] });
+      await other.succeed();
     });
   });
 
