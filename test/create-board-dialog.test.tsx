@@ -1,15 +1,22 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 
-const { createBoard } = vi.hoisted(() => ({ createBoard: vi.fn() }));
+import { OFFLINE_ERROR } from './server-action-rejection';
 
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+const { createBoard, push, toastError, toastSuccess } = vi.hoisted(() => ({
+  createBoard: vi.fn(),
+  push: vi.fn(),
+  toastError: vi.fn(),
+  toastSuccess: vi.fn(),
+}));
+
+vi.mock('sonner', () => ({ toast: { error: toastError, success: toastSuccess } }));
 // Required, not optional: without this the test imports the real `'use server'`
 // module and, through it, the real Prisma client.
 vi.mock('@/app/actions/board-actions', () => ({ createBoard }));
-vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }));
+vi.mock('next/navigation', () => ({ useRouter: () => ({ push }) }));
 vi.mock('@/components/ui/blur-fade', () => ({
   BlurFade: ({ children }: { children: ReactNode }) => <>{children}</>,
 }));
@@ -96,5 +103,59 @@ describe('CreateBoardDialog fields', () => {
       'maxlength',
       String(MAX_BOARD_DESCRIPTION_LENGTH),
     );
+  });
+});
+
+describe('CreateBoardDialog submit', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function submit(title: string) {
+    const onOpenChange = vi.fn();
+    const user = userEvent.setup();
+    render(<CreateBoardDialog open onOpenChange={onOpenChange} returnFocusId="new-board" />);
+    await user.type(screen.getByRole('textbox', { name: /^Title/ }), title);
+    await user.click(screen.getByRole('button', { name: 'Create board' }));
+    return { onOpenChange, user };
+  }
+
+  it('closes and opens the new board', async () => {
+    createBoard.mockResolvedValue({ data: { id: 'board-9' } });
+
+    const { onOpenChange } = await submit('Roadmap');
+
+    await waitFor(() => expect(push).toHaveBeenCalledWith('/board/board-9'));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(toastSuccess).toHaveBeenCalledWith('Board created!');
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it('shows the error and keeps the form when the create is refused', async () => {
+    createBoard.mockResolvedValue({ error: 'Failed to create board' });
+
+    const { onOpenChange } = await submit('Roadmap');
+
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith('Failed to create board'));
+    expect(screen.getByRole('button', { name: 'Create board' })).toBeEnabled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it('toasts, keeps the form and can retry when the request rejects', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    createBoard.mockRejectedValueOnce(OFFLINE_ERROR);
+
+    const { onOpenChange, user } = await submit('Roadmap');
+
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith('Failed to create board'));
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(consoleError).toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
+    expect(screen.getByRole('textbox', { name: /^Title/ })).toHaveValue('Roadmap');
+
+    createBoard.mockResolvedValue({ data: { id: 'board-9' } });
+    await user.click(screen.getByRole('button', { name: 'Create board' }));
+    await waitFor(() => expect(push).toHaveBeenCalledWith('/board/board-9'));
   });
 });
