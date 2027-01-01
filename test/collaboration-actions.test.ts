@@ -13,6 +13,7 @@ vi.mock('@/lib/prisma', () => ({
       count: vi.fn(),
       delete: vi.fn(),
     },
+    task: { updateMany: vi.fn() },
     activityLog: { create: vi.fn() },
     analyticsEvent: { createMany: vi.fn() },
     $transaction: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock('@/lib/rate-limit', async (importOriginal) => ({
   enforceRateLimit: vi.fn(async () => {}),
 }));
 
+import { redirect } from 'next/navigation';
 import { prisma } from '@/lib/prisma';
 import { createClient } from '@/lib/supabase/server';
 import { RateLimitError, enforceRateLimit } from '@/lib/rate-limit';
@@ -57,6 +59,7 @@ const db = prisma as unknown as {
   invitation: { findUnique: Mock; findMany: Mock; create: Mock; update: Mock };
   profile: { findUnique: Mock };
   boardMember: { findFirst: Mock; create: Mock; update: Mock; count: Mock; delete: Mock };
+  task: { updateMany: Mock };
   activityLog: { create: Mock };
   analyticsEvent: { createMany: Mock };
   $transaction: Mock;
@@ -117,6 +120,20 @@ function makeProfile(id: string, email: string) {
     createdAt: new Date('2026-01-01T00:00:00.000Z'),
     updatedAt: new Date('2026-01-01T00:00:00.000Z'),
   };
+}
+
+/**
+ * Gives `$transaction` a client of its own, so a test can tell a write made on `tx` from one
+ * made on the outer `prisma`, which would run outside the transaction (and, with a pool of
+ * one connection, wait on it forever).
+ */
+function useSeparateTx() {
+  const tx = {
+    boardMember: { findFirst: vi.fn(), count: vi.fn(), delete: vi.fn().mockResolvedValue({}) },
+    task: { updateMany: vi.fn().mockResolvedValue({ count: 2 }) },
+  };
+  db.$transaction.mockImplementation(async (cb: (client: typeof tx) => unknown) => cb(tx));
+  return tx;
 }
 
 // toActionError logs every rejection (expected PublicErrors included); keep that out of the
@@ -596,6 +613,62 @@ describe('removeBoardMember', () => {
     expect(result).toEqual({ data: { id: 'member-2' } });
     expect(db.boardMember.delete).toHaveBeenCalledWith({ where: { id: 'member-2' } });
   });
+
+  it("unassigns the removed user's tasks on this board in the delete's transaction", async () => {
+    const tx = useSeparateTx();
+    db.boardMember.findFirst.mockResolvedValue(makeMember({ role: 'OWNER' }));
+    tx.boardMember.findFirst.mockResolvedValue(
+      makeMember({ id: 'member-2', userId: TARGET_ID, role: 'EDITOR' }),
+    );
+
+    const result = await removeBoardMember(BOARD_A, TARGET_ID);
+
+    expect(result).toEqual({ data: { id: 'member-2' } });
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(tx.boardMember.delete).toHaveBeenCalledWith({ where: { id: 'member-2' } });
+    // Scoped by board AND by the removed user: not the caller's tasks, not other boards'.
+    expect(tx.task.updateMany.mock.calls).toEqual([
+      [{ where: { boardId: BOARD_A, assigneeId: TARGET_ID }, data: { assigneeId: null } }],
+    ]);
+    expect(db.boardMember.delete).not.toHaveBeenCalled();
+    expect(db.task.updateMany).not.toHaveBeenCalled();
+  });
+
+  it.each(['task', 'boardMember'] as const)(
+    'returns an error and logs no removal when the %s write fails',
+    async (model) => {
+      const tx = useSeparateTx();
+      db.boardMember.findFirst.mockResolvedValue(makeMember({ role: 'OWNER' }));
+      tx.boardMember.findFirst.mockResolvedValue(
+        makeMember({ id: 'member-2', userId: TARGET_ID, role: 'EDITOR' }),
+      );
+      const write = model === 'task' ? tx.task.updateMany : tx.boardMember.delete;
+      write.mockRejectedValue(new Error('connection lost'));
+
+      const result = await removeBoardMember(BOARD_A, TARGET_ID);
+
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({ error: 'Failed to remove member' });
+      // Rejecting the callback is what makes Prisma roll both writes back.
+      await expect(db.$transaction.mock.results[0]!.value).rejects.toThrow('connection lost');
+      expect(db.activityLog.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves tasks assigned when the last owner cannot be removed', async () => {
+    const tx = useSeparateTx();
+    db.boardMember.findFirst.mockResolvedValue(makeMember({ role: 'OWNER' }));
+    tx.boardMember.findFirst.mockResolvedValue(makeMember({ role: 'OWNER' }));
+    tx.boardMember.count.mockResolvedValue(1);
+
+    const result = await removeBoardMember(BOARD_A, USER_ID);
+
+    expect(result).toEqual({
+      error: 'Cannot remove the last owner — promote another owner first',
+    });
+    expect(tx.boardMember.delete).not.toHaveBeenCalled();
+    expect(tx.task.updateMany).not.toHaveBeenCalled();
+  });
 });
 
 describe('leaveBoard', () => {
@@ -611,6 +684,7 @@ describe('leaveBoard', () => {
       error: 'Cannot leave as the last owner — promote another owner first',
     });
     expect(db.boardMember.delete).not.toHaveBeenCalled();
+    expect(db.task.updateMany).not.toHaveBeenCalled();
   });
 
   it('lets a non-owner leave — deletes their membership and logs MEMBER_REMOVED', async () => {
@@ -627,6 +701,40 @@ describe('leaveBoard', () => {
       expect.objectContaining({ data: expect.objectContaining({ action: 'MEMBER_REMOVED' }) }),
     );
   });
+
+  it("unassigns the leaver's tasks on this board in the delete's transaction", async () => {
+    const tx = useSeparateTx();
+    db.boardMember.findFirst.mockResolvedValue(makeMember({ id: 'member-self', role: 'EDITOR' }));
+
+    const result = await leaveBoard(BOARD_A);
+
+    expect(result).toEqual({ data: { id: BOARD_A } });
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(tx.boardMember.delete).toHaveBeenCalledWith({ where: { id: 'member-self' } });
+    expect(tx.task.updateMany.mock.calls).toEqual([
+      [{ where: { boardId: BOARD_A, assigneeId: USER_ID }, data: { assigneeId: null } }],
+    ]);
+    expect(db.boardMember.delete).not.toHaveBeenCalled();
+    expect(db.task.updateMany).not.toHaveBeenCalled();
+  });
+
+  it.each(['task', 'boardMember'] as const)(
+    'returns an error and stays on the board when the %s write fails',
+    async (model) => {
+      const tx = useSeparateTx();
+      db.boardMember.findFirst.mockResolvedValue(makeMember({ id: 'member-self', role: 'EDITOR' }));
+      const write = model === 'task' ? tx.task.updateMany : tx.boardMember.delete;
+      write.mockRejectedValue(new Error('connection lost'));
+
+      const result = await leaveBoard(BOARD_A);
+
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({ error: 'Failed to leave board' });
+      await expect(db.$transaction.mock.results[0]!.value).rejects.toThrow('connection lost');
+      expect(db.activityLog.create).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('rate limiting', () => {
