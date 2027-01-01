@@ -9,6 +9,7 @@ import type {
   BoardWithDetails,
   BoardMemberWithProfile,
   ColumnWithTasks,
+  TaskPlacement,
   TaskWithAssignee,
 } from '@/types';
 
@@ -51,6 +52,42 @@ function byPosition(a: { position: number }, b: { position: number }): number {
 
 function timestamp(value: Date | string): number {
   return value instanceof Date ? value.getTime() : new Date(value).getTime();
+}
+
+/** Where a card currently sits, or null if it is not on the board. */
+export function findTaskPlacement(state: BoardState, taskId: string): TaskPlacement | null {
+  for (const col of state.columns) {
+    const index = col.tasks.findIndex((task) => task.id === taskId);
+    if (index === -1) continue;
+    const { position, updatedAt } = col.tasks[index];
+    return { columnId: col.id, index, position, updatedAt };
+  }
+  return null;
+}
+
+/**
+ * Whether both describe the same spot for the same stored row. `index` is left out because
+ * other cards coming and going shift it. `updatedAt` is in because the server can compute
+ * the very position an optimistic move did: a newer row there means the move was stored.
+ */
+export function isSamePlacement(a: TaskPlacement, b: TaskPlacement): boolean {
+  return (
+    a.columnId === b.columnId &&
+    a.position === b.position &&
+    timestamp(a.updatedAt) === timestamp(b.updatedAt)
+  );
+}
+
+/**
+ * The index at which a card returning to `placement` keeps `tasks` in position order.
+ * Positions can tie (two tasks created at once); the old index then picks the slot.
+ */
+function returnIndex(tasks: readonly { position: number }[], placement: TaskPlacement): number {
+  const first = tasks.findIndex((task) => task.position >= placement.position);
+  if (first === -1) return tasks.length;
+  const next = tasks.findIndex((task) => task.position > placement.position);
+  const last = next === -1 ? tasks.length : next;
+  return Math.min(Math.max(placement.index, first), last);
 }
 
 /**
@@ -253,30 +290,36 @@ export function boardReducer(state: BoardState, action: BoardAction): BoardState
     }
 
     case 'MOVE_TASK': {
-      const { taskId, fromColumnId, toColumnId, fromIndex, toIndex } = action.payload;
+      const { taskId, fromColumnId, toColumnId, toIndex } = action.payload;
 
-      if (fromColumnId === toColumnId) {
-        // Same-column reorder: splice, then give the moved task a position
-        // between its new neighbours. Every other task keeps its identity.
-        return {
-          ...state,
-          columns: state.columns.map((col) => {
-            if (col.id !== fromColumnId) return col;
-            const tasks = [...col.tasks];
-            const [moved] = tasks.splice(fromIndex, 1);
-            if (!moved) return col;
-            const position = positionBetween(tasks[toIndex - 1], tasks[toIndex]);
-            tasks.splice(toIndex, 0, moved.position === position ? moved : { ...moved, position });
-            return { ...col, tasks };
-          }),
-        };
-      }
-
+      // By id, never by the drag's source index: a sync that landed mid-drag may have
+      // shifted the list, and the index would then pick up a different card.
       const taskToMove = state.columns
         .find((c) => c.id === fromColumnId)
         ?.tasks.find((t) => t.id === taskId);
 
-      if (!taskToMove) return state;
+      // The target column may be gone too: leave the card where it is rather than
+      // dropping it out of the board entirely.
+      if (!taskToMove || !state.columns.some((c) => c.id === toColumnId)) return state;
+
+      if (fromColumnId === toColumnId) {
+        // Same-column reorder: take the task out, then give it a position between its
+        // new neighbours. Every other task keeps its identity.
+        return {
+          ...state,
+          columns: state.columns.map((col) => {
+            if (col.id !== fromColumnId) return col;
+            const tasks = col.tasks.filter((t) => t.id !== taskId);
+            const position = positionBetween(tasks[toIndex - 1], tasks[toIndex]);
+            tasks.splice(
+              toIndex,
+              0,
+              taskToMove.position === position ? taskToMove : { ...taskToMove, position },
+            );
+            return { ...col, tasks };
+          }),
+        };
+      }
 
       return {
         ...state,
@@ -294,6 +337,33 @@ export function boardReducer(state: BoardState, action: BoardAction): BoardState
             return { ...col, tasks };
           }
           return col;
+        }),
+      };
+    }
+
+    case 'REVERT_MOVE': {
+      const { taskId, from, to } = action.payload;
+      const current = findTaskPlacement(state, taskId);
+      const task = state.columns
+        .find((col) => col.id === to.columnId)
+        ?.tasks.find((t) => t.id === taskId);
+      // Anything that took the card off `to` (a sync, a collaborator, a delete) is newer
+      // than the failed move, so there is nothing left to undo.
+      if (!current || !task || !isSamePlacement(current, to)) return state;
+      // The source column is gone: leave the card rather than dropping it off the board.
+      if (!state.columns.some((col) => col.id === from.columnId)) return state;
+
+      return {
+        ...state,
+        columns: state.columns.map((col) => {
+          if (col.id !== from.columnId && col.id !== to.columnId) return col;
+          const tasks = col.tasks.filter((t) => t.id !== taskId);
+          if (col.id === from.columnId) {
+            // Only the placement goes back; an edit made to the card meanwhile stays.
+            const { columnId, position } = from;
+            tasks.splice(returnIndex(tasks, from), 0, { ...task, columnId, position });
+          }
+          return { ...col, tasks };
         }),
       };
     }

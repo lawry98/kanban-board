@@ -18,6 +18,14 @@ export interface BoardState {
   members: BoardMemberWithProfile[];
 }
 
+/** Where a card sits, and which stored version of its row (`updatedAt`) was there. */
+export interface TaskPlacement {
+  columnId: string;
+  index: number;
+  position: number;
+  updatedAt: Date;
+}
+
 export type BoardAction =
   | {
       type: 'MOVE_TASK';
@@ -25,9 +33,13 @@ export type BoardAction =
         taskId: string;
         fromColumnId: string;
         toColumnId: string;
-        fromIndex: number;
         toIndex: number;
       };
+    }
+  | {
+      /** Undoes a MOVE_TASK that failed to save, unless the card has left `to` since. */
+      type: 'REVERT_MOVE';
+      payload: { taskId: string; from: TaskPlacement; to: TaskPlacement };
     }
   | { type: 'ADD_TASK'; payload: TaskWithAssignee }
   | { type: 'UPDATE_TASK'; payload: Partial<TaskWithAssignee> & { id: string } }
