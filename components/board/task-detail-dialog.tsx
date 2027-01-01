@@ -50,17 +50,36 @@ interface TaskFormProps {
   onClose: () => void;
 }
 
+/** A person the Assignee field can show. */
+interface AssigneeOption {
+  id: string;
+  name: string;
+  avatarUrl: string | null;
+  /** Not on the board any more. */
+  isFormer?: boolean;
+}
+
 function TaskForm({ task, onClose }: TaskFormProps) {
   const { state, dispatch, canEdit } = useBoardContext();
-  const [title, setTitle] = useState(task.title);
-  const [description, setDescription] = useState(task.description ?? '');
-  const [priority, setPriority] = useState<string>(task.priority);
-  const [assigneeId, setAssigneeId] = useState<string>(task.assigneeId ?? 'none');
-  const [columnId, setColumnId] = useState(task.columnId);
-  const initialDueDate = task.dueDate ? formatCalendarDate(task.dueDate) : '';
+  // The task the fields below were filled from. Save compares against this, not `task`: if the
+  // prop changes while the dialog is open, an untouched field must not look like an edit.
+  const [initialTask] = useState(task);
+  const [title, setTitle] = useState(initialTask.title);
+  const [description, setDescription] = useState(initialTask.description ?? '');
+  const [priority, setPriority] = useState<string>(initialTask.priority);
+  const initialAssignee: AssigneeOption | null = initialTask.assigneeId
+    ? {
+        id: initialTask.assigneeId,
+        name: initialTask.assignee?.fullName?.trim() || 'Unknown user',
+        avatarUrl: initialTask.assignee?.avatarUrl ?? null,
+      }
+    : null;
+  const [assignee, setAssignee] = useState(initialAssignee);
+  const [columnId, setColumnId] = useState(initialTask.columnId);
+  const initialDueDate = initialTask.dueDate ? formatCalendarDate(initialTask.dueDate) : '';
   const [dueDate, setDueDate] = useState(initialDueDate);
   const [labelInput, setLabelInput] = useState('');
-  const [labels, setLabels] = useState<string[]>(task.labels);
+  const [labels, setLabels] = useState<string[]>(initialTask.labels);
   const [isSaving, setIsSaving] = useState(false);
   // Shown only after a Save with an empty title; cleared as soon as it has text again.
   const [titleError, setTitleError] = useState(false);
@@ -94,21 +113,24 @@ function TaskForm({ task, onClose }: TaskFormProps) {
     // Only what the user changed: re-sending untouched fields would overwrite a
     // collaborator's concurrent edit with this dialog's stale copy.
     const changes: UpdateTaskInput = {};
-    if (title.trim() !== task.title) changes.title = title.trim();
-    if (description !== (task.description ?? '')) changes.description = description || null;
-    if (priority !== task.priority) changes.priority = priority as TaskWithAssignee['priority'];
+    if (title.trim() !== initialTask.title) changes.title = title.trim();
+    if (description !== (initialTask.description ?? '')) changes.description = description || null;
+    if (priority !== initialTask.priority) {
+      changes.priority = priority as TaskWithAssignee['priority'];
+    }
     // Text still in the label box counts. It stays there, so a failed save can be retried.
     const nextLabels = labelsWithInput();
     if (
-      nextLabels.length !== task.labels.length ||
-      nextLabels.some((l, i) => l !== task.labels[i])
+      nextLabels.length !== initialTask.labels.length ||
+      nextLabels.some((l, i) => l !== initialTask.labels[i])
     ) {
       changes.labels = nextLabels;
     }
     if (dueDate !== initialDueDate) changes.dueDate = dueDate || null;
-    const nextAssigneeId = assigneeId === 'none' ? null : assigneeId;
-    if (nextAssigneeId !== task.assigneeId) changes.assigneeId = nextAssigneeId;
-    if (columnId !== task.columnId) changes.columnId = columnId;
+    // The server rejects an assignee who isn't a member, so a former one must not be re-sent.
+    const assigneeId = assignee?.id ?? null;
+    if (assigneeId !== initialTask.assigneeId) changes.assigneeId = assigneeId;
+    if (columnId !== initialTask.columnId) changes.columnId = columnId;
 
     if (Object.keys(changes).length === 0) {
       onClose();
@@ -172,6 +194,19 @@ function TaskForm({ task, onClose }: TaskFormProps) {
     const neighbour = labels[index + 1] ?? labels[index - 1];
     (neighbour ? removeLabelButtonsRef.current.get(neighbour) : labelInputRef.current)?.focus();
     setLabels(labels.filter((l) => l !== label));
+  }
+
+  const assigneeOptions: AssigneeOption[] = state.members.map(({ userId, profile }) => ({
+    id: userId,
+    name: profile.fullName ?? profile.email,
+    avatarUrl: profile.avatarUrl,
+  }));
+  // Select shows nothing for a value without an option, so whoever the field holds, or can go
+  // back to, keeps one after leaving the board.
+  for (const person of [initialAssignee, assignee]) {
+    if (person && !assigneeOptions.some((option) => option.id === person.id)) {
+      assigneeOptions.push({ ...person, isFormer: true });
+    }
   }
 
   const creatorName = task.creator?.fullName ?? 'a deleted user';
@@ -271,31 +306,36 @@ function TaskForm({ task, onClose }: TaskFormProps) {
             {/* Assignee */}
             <div className="space-y-1">
               <Label htmlFor="task-assignee">Assignee</Label>
-              <Select value={assigneeId} onValueChange={setAssigneeId} disabled={!canEdit}>
-                <SelectTrigger id="task-assignee">
+              <Select
+                value={assignee?.id ?? 'none'}
+                onValueChange={(id) =>
+                  setAssignee(assigneeOptions.find((option) => option.id === id) ?? null)
+                }
+                disabled={!canEdit}
+              >
+                {/* Wraps and grows: a former member's name and note don't fit on one line. */}
+                <SelectTrigger
+                  id="task-assignee"
+                  className="min-h-9 max-w-full text-left wrap-anywhere whitespace-normal data-[size=default]:h-auto"
+                >
                   <SelectValue placeholder="Unassigned" />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="none">Unassigned</SelectItem>
-                  {state.members.map((member) => {
-                    const name = member.profile.fullName ?? member.profile.email;
-                    return (
-                      <SelectItem key={member.userId} value={member.userId}>
-                        <div className="flex items-center gap-2">
-                          {/* The name follows; initials would read it twice. */}
-                          <Avatar className="h-4 w-4" aria-hidden="true">
-                            {member.profile.avatarUrl && (
-                              <AvatarImage src={member.profile.avatarUrl} alt={name} />
-                            )}
-                            <AvatarFallback className="text-foreground text-[8px]">
-                              {name.slice(0, 2).toUpperCase()}
-                            </AvatarFallback>
-                          </Avatar>
-                          {name}
-                        </div>
-                      </SelectItem>
-                    );
-                  })}
+                  {assigneeOptions.map(({ id, name, avatarUrl, isFormer }) => (
+                    <SelectItem key={id} value={id}>
+                      <div className="flex items-center gap-2">
+                        {/* The name follows; initials would read it twice. */}
+                        <Avatar className="h-4 w-4" aria-hidden="true">
+                          {avatarUrl && <AvatarImage src={avatarUrl} alt={name} />}
+                          <AvatarFallback className="text-foreground text-[8px]">
+                            {name.slice(0, 2).toUpperCase()}
+                          </AvatarFallback>
+                        </Avatar>
+                        {isFormer ? `${name} (no longer a member)` : name}
+                      </div>
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>
