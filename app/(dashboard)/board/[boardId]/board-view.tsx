@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { DragDropContext, type DropResult, type ResponderProvided } from '@hello-pangea/dnd';
 import { Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
@@ -10,7 +10,13 @@ import { ActivityFeed } from '@/components/board/activity-feed';
 import { BoardHeader } from '@/components/board/board-header';
 import { Column } from '@/components/board/column';
 import { TaskDetailDialog } from '@/components/board/task-detail-dialog';
-import { BoardProvider, useBoardContext } from '@/contexts/board-context';
+import {
+  BoardProvider,
+  boardReducer,
+  findTaskPlacement,
+  isSamePlacement,
+  useBoardContext,
+} from '@/contexts/board-context';
 import { useRealtime } from '@/hooks/use-realtime';
 import { focusById, taskCardId } from '@/lib/dom-ids';
 import {
@@ -20,7 +26,7 @@ import {
   announceDragUpdate,
 } from '@/lib/drag-announcements';
 import { moveTask } from '@/app/actions/task-actions';
-import type { BoardWithDetails, TaskWithAssignee } from '@/types';
+import type { BoardAction, BoardWithDetails, TaskPlacement, TaskWithAssignee } from '@/types';
 
 interface BoardViewProps {
   board: BoardWithDetails;
@@ -28,10 +34,26 @@ interface BoardViewProps {
   userRole: 'OWNER' | 'EDITOR' | 'VIEWER';
 }
 
+/** A drop whose save has not settled: where it took the card from, and where it put it. */
+interface PendingMove {
+  taskId: string;
+  from: TaskPlacement;
+  to: TaskPlacement;
+}
+
+/** Takes a settled drop off the list; returns the same card's next unsettled one, if any. */
+function settleMove(pendingMoves: PendingMove[], settled: PendingMove): PendingMove | undefined {
+  const index = pendingMoves.indexOf(settled);
+  pendingMoves.splice(index, 1);
+  return pendingMoves.slice(index).find((move) => move.taskId === settled.taskId);
+}
+
 function BoardContent() {
   const { state, dispatch, board, canEdit, isOwner } = useBoardContext();
   const [selectedTask, setSelectedTask] = useState<TaskWithAssignee | null>(null);
   const [activityOpen, setActivityOpen] = useState(false);
+  // Unsettled drops, oldest first. Only event handlers read it, so it needs no re-render.
+  const pendingMovesRef = useRef<PendingMove[]>([]);
 
   // Drives the first-run coaching hint: a board with columns but no tasks yet.
   const taskCount = state.columns.reduce((sum, col) => sum + col.tasks.length, 0);
@@ -53,16 +75,22 @@ function BoardContent() {
       return;
 
     // Optimistic update
-    dispatch({
+    const move: BoardAction = {
       type: 'MOVE_TASK',
       payload: {
         taskId: draggableId,
         fromColumnId: source.droppableId,
         toColumnId: destination.droppableId,
-        fromIndex: source.index,
         toIndex: destination.index,
       },
-    });
+    };
+    // A revert must know exactly where the move puts the card. The reducer is pure, so
+    // running it here gives the placement the dispatch below will.
+    const from = findTaskPlacement(state, draggableId);
+    const to = findTaskPlacement(boardReducer(state, move), draggableId);
+    const pending: PendingMove | null = from && to ? { taskId: draggableId, from, to } : null;
+    if (pending) pendingMovesRef.current.push(pending);
+    dispatch(move);
 
     // Server sync
     let error: string | undefined;
@@ -78,6 +106,7 @@ function BoardContent() {
       console.error('moveTask failed:', err);
       error = 'Failed to move task';
     }
+    const laterMove = pending && settleMove(pendingMovesRef.current, pending);
     if (error) {
       // 'Forbidden' means the caller lost edit rights (e.g. demoted to viewer
       // between render and drop) — say so rather than a generic failure.
@@ -86,17 +115,16 @@ function BoardContent() {
           ? "You're a viewer — you can't move tasks on this board"
           : 'Failed to move task',
       );
-      // Revert by re-dispatching the original position
-      dispatch({
-        type: 'MOVE_TASK',
-        payload: {
-          taskId: draggableId,
-          fromColumnId: destination.droppableId,
-          toColumnId: source.droppableId,
-          fromIndex: destination.index,
-          toIndex: source.index,
-        },
-      });
+      if (pending && laterMove) {
+        // Dragged again before this save failed: that drop now decides where the card is.
+        // Should it fail too, the card belongs where this one started, because the server
+        // never stored the stop in between.
+        if (isSamePlacement(laterMove.from, pending.to)) laterMove.from = pending.from;
+      } else if (pending) {
+        // The reducer decides against its current state, which a sync may have replaced
+        // since the drop, and leaves the card alone if it is no longer where we put it.
+        dispatch({ type: 'REVERT_MOVE', payload: pending });
+      }
       // Moving back remounts the card in its old list, which drops a keyboard user's focus
       // to <body>. Only then: never take focus from wherever the user has since moved it.
       requestAnimationFrame(() => {

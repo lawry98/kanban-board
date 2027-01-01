@@ -40,21 +40,22 @@ vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 import { BoardView } from '@/app/(dashboard)/board/[boardId]/board-view';
 import { moveTask } from '@/app/actions/task-actions';
+import { useRealtime } from '@/hooks/use-realtime';
 import { taskCardId } from '@/lib/dom-ids';
 import { DRAG_HANDLE_INSTRUCTIONS } from '@/lib/drag-announcements';
-import type { BoardWithDetails, ColumnWithTasks, TaskWithAssignee } from '@/types';
+import type { BoardAction, BoardWithDetails, ColumnWithTasks, TaskWithAssignee } from '@/types';
 
 const EPOCH = new Date('2026-01-01T00:00:00.000Z');
 const USER_ID = '44444444-4444-4444-8444-444444444444';
 
-function makeTask(id: string, columnId: string, title: string): TaskWithAssignee {
+function makeTask(id: string, columnId: string, title: string, position = 1000): TaskWithAssignee {
   return {
     id,
     columnId,
     boardId: 'board-1',
     title,
     description: null,
-    position: 1000,
+    position,
     priority: 'NONE',
     labels: [],
     dueDate: null,
@@ -355,5 +356,272 @@ describe('BoardView drag announcements', () => {
     );
     expect(said(provided)).toMatch(/^Dropped Write launch post/);
     expect(moveTask).not.toHaveBeenCalled();
+  });
+});
+
+describe('BoardView failed move', () => {
+  type MoveResult = Awaited<ReturnType<typeof moveTask>>;
+
+  const LATER = new Date('2026-01-02T00:00:00.000Z');
+
+  /** Cards 1, 2, 3 in To do and card 4 in Doing, as the server stores them. */
+  function serverColumns(): ColumnWithTasks[] {
+    return [
+      makeColumn('todo', 'To do', [
+        makeTask('1', 'todo', 'One', 1000),
+        makeTask('2', 'todo', 'Two', 2000),
+        makeTask('3', 'todo', 'Three', 3000),
+      ]),
+      makeColumn('doing', 'Doing', [makeTask('4', 'doing', 'Four', 1000)]),
+    ];
+  }
+
+  /** Card ids per column, in the order they are on screen. */
+  function layout(): Record<string, string[]> {
+    return Object.fromEntries(
+      [...document.querySelectorAll('[data-rfd-droppable-id]')].map((list) => [
+        list.getAttribute('data-rfd-droppable-id'),
+        [...list.querySelectorAll('[data-rfd-draggable-id]')].map((card) =>
+          card.getAttribute('data-rfd-draggable-id'),
+        ),
+      ]),
+    );
+  }
+
+  /** Dispatches as useRealtime does: through the `dispatch` BoardView handed it. */
+  function dispatch(action: BoardAction) {
+    const call = vi.mocked(useRealtime).mock.lastCall;
+    if (!call) throw new Error('useRealtime was not called');
+    act(() => call[1](action));
+  }
+
+  function sync(columns: ColumnWithTasks[]) {
+    dispatch({
+      type: 'SYNC_STATE',
+      payload: { meta: { title: 'QA board', description: null }, columns, members: [] },
+    });
+  }
+
+  /** Drops a card and leaves its save pending; the returned functions settle it. */
+  function drag(taskId: string, from: [string, number], to: [string, number]) {
+    let resolve!: (result: MoveResult) => void;
+    let reject!: (reason: Error) => void;
+    vi.mocked(moveTask).mockReturnValueOnce(
+      new Promise<MoveResult>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      }),
+    );
+    act(() => {
+      dnd.props?.onDragEnd(
+        {
+          draggableId: taskId,
+          type: 'DEFAULT',
+          mode: 'SNAP',
+          source: { droppableId: from[0], index: from[1] },
+          destination: { droppableId: to[0], index: to[1] },
+          combine: null,
+          reason: 'DROP',
+        },
+        { announce: vi.fn() },
+      );
+    });
+    return {
+      succeed: () => act(async () => resolve({ data: true })),
+      returnError: (error = 'Failed to move task') => act(async () => resolve({ error })),
+      reject: () => act(async () => reject(new Error('offline'))),
+    };
+  }
+
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  // A failed move refocuses its card on the next frame. Let that frame pass, or it can
+  // fire inside the next test, whose cards have the same ids, and take the focus there.
+  afterEach(() => act(() => new Promise<void>((done) => requestAnimationFrame(() => done()))));
+
+  describe.each(['returnError', 'reject'] as const)('when the save fails (%s)', (fail) => {
+    const START = { todo: ['1', '2', '3'], doing: ['4'] };
+    const moves = [
+      {
+        name: 'same-column',
+        to: ['todo', 2] as [string, number],
+        moved: { todo: ['2', '3', '1'], doing: ['4'] },
+      },
+      {
+        name: 'cross-column',
+        to: ['doing', 1] as [string, number],
+        moved: { todo: ['2', '3'], doing: ['4', '1'] },
+      },
+    ];
+
+    describe.each(moves)('$name', ({ to, moved }) => {
+      it('puts the card back where it was', async () => {
+        renderBoard(serverColumns());
+        const save = drag('1', ['todo', 0], to);
+        expect(layout()).toEqual(moved);
+
+        await save[fail]();
+
+        expect(layout()).toEqual(START);
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith('Failed to move task');
+      });
+
+      it('moves nothing when a sync already put the card back', async () => {
+        renderBoard(serverColumns());
+        const save = drag('1', ['todo', 0], to);
+        sync(serverColumns());
+        expect(layout()).toEqual(START);
+
+        await save[fail]();
+
+        expect(layout()).toEqual(START);
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith('Failed to move task');
+      });
+
+      it('leaves the card where a collaborator has since moved it', async () => {
+        renderBoard(serverColumns());
+        const save = drag('1', ['todo', 0], to);
+        const [todo, doing] = serverColumns();
+        const elsewhere = { ...makeTask('1', 'doing', 'One', 0), updatedAt: LATER };
+        sync([
+          { ...todo, tasks: todo.tasks.slice(1) },
+          { ...doing, tasks: [elsewhere, ...doing.tasks] },
+        ]);
+
+        await save[fail]();
+
+        expect(layout()).toEqual({ todo: ['2', '3'], doing: ['1', '4'] });
+      });
+
+      it('moves nothing when the card was deleted meanwhile', async () => {
+        renderBoard(serverColumns());
+        const save = drag('1', ['todo', 0], to);
+        const [todo, doing] = serverColumns();
+        sync([{ ...todo, tasks: todo.tasks.slice(1) }, doing]);
+
+        await save[fail]();
+
+        expect(layout()).toEqual({ todo: ['2', '3'], doing: ['4'] });
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith('Failed to move task');
+      });
+    });
+
+    it('keeps a move the server did store before the response failed', async () => {
+      // Between 2 and 3 the client and the server compute the same midpoint, so only the
+      // synced row's `updatedAt` tells a stored move from an optimistic one.
+      renderBoard(serverColumns());
+      const save = drag('1', ['todo', 0], ['todo', 1]);
+      const [todo, doing] = serverColumns();
+      const [, two, three] = todo.tasks;
+      const stored = { ...makeTask('1', 'todo', 'One', 2500), updatedAt: LATER };
+      sync([{ ...todo, tasks: [two, stored, three] }, doing]);
+
+      await save[fail]();
+
+      expect(layout()).toEqual({ todo: ['2', '1', '3'], doing: ['4'] });
+    });
+
+    it('finds the original slot again after other cards were moved', async () => {
+      renderBoard(serverColumns());
+      const first = drag('2', ['todo', 1], ['doing', 0]);
+      // 1 leaves and 3 stays, so 2 belongs before 3 now: index 0, not its old index 1.
+      const second = drag('1', ['todo', 0], ['doing', 2]);
+      expect(layout()).toEqual({ todo: ['3'], doing: ['2', '4', '1'] });
+
+      await first[fail]();
+      await second.succeed();
+
+      expect(layout()).toEqual({ todo: ['2', '3'], doing: ['4', '1'] });
+    });
+
+    it('returns focus to a card that a sync moved back before the save failed', async () => {
+      renderBoard(serverColumns());
+      const save = drag('1', ['todo', 0], ['doing', 1]);
+      sync(serverColumns());
+      expect(document.activeElement).toBe(document.body);
+
+      await save[fail]();
+
+      await waitFor(() => expect(document.getElementById(taskCardId('1'))).toHaveFocus());
+    });
+  });
+
+  describe('when the same card is dragged again before the first save settles', () => {
+    it('leaves the card at its second drop when only the first save fails', async () => {
+      renderBoard(serverColumns());
+      const first = drag('1', ['todo', 0], ['doing', 1]);
+      const second = drag('1', ['doing', 1], ['doing', 0]);
+
+      await first.returnError();
+      expect(layout()).toEqual({ todo: ['2', '3'], doing: ['1', '4'] });
+
+      await second.succeed();
+      expect(layout()).toEqual({ todo: ['2', '3'], doing: ['1', '4'] });
+    });
+
+    it('goes back to the first drop when only the second save fails', async () => {
+      renderBoard(serverColumns());
+      const first = drag('1', ['todo', 0], ['doing', 1]);
+      const second = drag('1', ['doing', 1], ['doing', 0]);
+
+      await first.succeed();
+      await second.returnError();
+
+      expect(layout()).toEqual({ todo: ['2', '3'], doing: ['4', '1'] });
+    });
+
+    it('goes back to the original slot, not the unsaved first drop, when both fail', async () => {
+      renderBoard(serverColumns());
+      const first = drag('1', ['todo', 0], ['doing', 1]);
+      const second = drag('1', ['doing', 1], ['doing', 0]);
+
+      await first.returnError();
+      await second.returnError();
+
+      expect(layout()).toEqual({ todo: ['1', '2', '3'], doing: ['4'] });
+      expect(toast.error).toHaveBeenCalledTimes(2);
+    });
+
+    it('goes back to the original slot when both fail, last save first', async () => {
+      renderBoard(serverColumns());
+      const first = drag('1', ['todo', 0], ['doing', 1]);
+      const second = drag('1', ['doing', 1], ['doing', 0]);
+
+      await second.returnError();
+      expect(layout()).toEqual({ todo: ['2', '3'], doing: ['4', '1'] });
+
+      await first.returnError();
+      expect(layout()).toEqual({ todo: ['1', '2', '3'], doing: ['4'] });
+    });
+
+    it('does not undo a later drag back into the slot whose first save failed', async () => {
+      // The first and third drops get the same column and position, so the card looks
+      // like it is still where the failed first drop left it.
+      renderBoard(serverColumns());
+      const first = drag('1', ['todo', 0], ['todo', 2]);
+      const second = drag('1', ['todo', 2], ['todo', 0]);
+      const third = drag('1', ['todo', 0], ['todo', 2]);
+
+      await first.returnError();
+      expect(layout()).toEqual({ todo: ['2', '3', '1'], doing: ['4'] });
+
+      await second.returnError();
+      await third.returnError();
+      expect(layout()).toEqual({ todo: ['1', '2', '3'], doing: ['4'] });
+    });
+  });
+
+  it('still tells a demoted viewer why the card went back', async () => {
+    renderBoard(serverColumns());
+    const save = drag('1', ['todo', 0], ['todo', 2]);
+
+    await save.returnError('Forbidden');
+
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      "You're a viewer — you can't move tasks on this board",
+    );
+    expect(layout()).toEqual({ todo: ['1', '2', '3'], doing: ['4'] });
   });
 });
