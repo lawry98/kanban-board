@@ -38,22 +38,27 @@ export function CreateBoardDialog({ open, onOpenChange, returnFocusId }: CreateB
     if (!title.trim()) return;
 
     setIsLoading(true);
-    const result = await createBoard({
-      title: title.trim(),
-      description: description.trim() || undefined,
-    });
-    setIsLoading(false);
+    try {
+      const result = await createBoard({
+        title: title.trim(),
+        description: description.trim() || undefined,
+      });
+      if (result.error) {
+        toast.error(result.error);
+        return;
+      }
 
-    if (result.error) {
-      toast.error(result.error);
-      return;
+      toast.success('Board created!');
+      onOpenChange(false);
+      setTitle('');
+      setDescription('');
+      router.push(`/board/${result.data?.id}`);
+    } catch (err) {
+      console.error('createBoard failed:', err);
+      toast.error('Failed to create board');
+    } finally {
+      setIsLoading(false);
     }
-
-    toast.success('Board created!');
-    onOpenChange(false);
-    setTitle('');
-    setDescription('');
-    router.push(`/board/${result.data?.id}`);
   }
 
   return (

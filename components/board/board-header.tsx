@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { unstable_rethrow } from 'next/navigation';
 import { Activity, MoreHorizontal, Share2, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -41,6 +42,10 @@ export function BoardHeader({ realtimeStatus, onOpenActivity }: BoardHeaderProps
   // off it; comparing against the live title alone would write the stale seed
   // back over a rename a collaborator made while the editor was open.
   const editSeedRef = useRef(title);
+  // What a failed rename goes back to: the last title that came from the server.
+  const savedTitleRef = useRef(title);
+  // The latest rename, for as long as its title is the one on screen.
+  const shownRenameRef = useRef<{ title: string } | null>(null);
   // Enter/Escape set this so focus returns to the title button once the editor
   // closes. A click-away blur leaves it unset: focus belongs to what was clicked.
   const restoreFocusRef = useRef(false);
@@ -58,6 +63,15 @@ export function BoardHeader({ realtimeStatus, onOpenActivity }: BoardHeaderProps
     titleButtonRef.current?.focus();
   }, [isEditingTitle]);
 
+  // Any title other than the shown rename's came from the server (a resync, or an earlier
+  // rename that succeeded), so it ends that rename's claim on the title. A layout effect, so
+  // the refs never lag behind a title that is already on screen.
+  useLayoutEffect(() => {
+    if (shownRenameRef.current?.title === title) return;
+    shownRenameRef.current = null;
+    savedTitleRef.current = title;
+  }, [title]);
+
   function startEditing() {
     editSeedRef.current = title;
     setTitleValue(title);
@@ -68,18 +82,28 @@ export function BoardHeader({ realtimeStatus, onOpenActivity }: BoardHeaderProps
     const next = raw.trim();
     if (!next || next === editSeedRef.current || next === title) return;
 
-    // Snapshot at call time; revert only this field so a concurrent resync of
-    // columns/members is not rolled back with it.
-    const previous = title;
-    dispatch({ type: 'UPDATE_BOARD', payload: { title: next } });
-    const result = await updateBoard(board.id, { title: next });
-    if ('error' in result) {
-      dispatch({ type: 'UPDATE_BOARD', payload: { title: previous } });
+    const rename = { title: next };
+    shownRenameRef.current = rename;
+    dispatch({ type: 'UPDATE_BOARD', payload: rename });
+    try {
+      const result = await updateBoard(board.id, rename);
+      if (result.data) {
+        savedTitleRef.current = result.data.title;
+        dispatch({ type: 'UPDATE_BOARD', payload: { title: result.data.title } });
+        toast.success('Board updated');
+        return;
+      }
       toast.error(result.error);
-      return;
+    } catch (err) {
+      // The action itself rejected (offline, aborted fetch): revert exactly as for an { error }.
+      console.error('updateBoard failed:', err);
+      toast.error('Failed to update board');
     }
-    dispatch({ type: 'UPDATE_BOARD', payload: { title: result.data.title } });
-    toast.success('Board updated');
+    // Revert only this field, and only while this rename is still what is shown: a resync or
+    // a later rename may have replaced it, and that title must stay.
+    if (shownRenameRef.current === rename) {
+      dispatch({ type: 'UPDATE_BOARD', payload: { title: savedTitleRef.current } });
+    }
   }
 
   // Blur is the single save path: Enter blurs the input, so Enter + blur cannot
@@ -92,9 +116,17 @@ export function BoardHeader({ realtimeStatus, onOpenActivity }: BoardHeaderProps
   }
 
   async function handleDeleteBoard() {
-    // deleteBoard redirects to /boards on success; only a failure returns here.
-    const result = await deleteBoard(board.id);
-    if (result?.error) toast.error(result.error);
+    try {
+      // deleteBoard redirects to /boards on success; only a failure returns here.
+      const result = await deleteBoard(board.id);
+      if (result?.error) toast.error(result.error);
+    } catch (err) {
+      // Next delivers that redirect as a rejection, not a failure. Rethrown, it goes through
+      // ConfirmDialog to `unhandledrejection`, where Next's router picks it up.
+      unstable_rethrow(err);
+      console.error('deleteBoard failed:', err);
+      toast.error('Failed to delete board');
+    }
   }
 
   return (

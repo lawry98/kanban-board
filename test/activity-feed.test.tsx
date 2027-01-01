@@ -1,5 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+
+import { OFFLINE_ERROR } from './server-action-rejection';
 
 vi.mock('@/app/actions/task-actions', () => ({ getActivityLogs: vi.fn() }));
 
@@ -75,5 +78,67 @@ describe('ActivityFeed descriptions', () => {
     await renderFeedWith(makeLog(action, metadata));
 
     expect(await screen.findByText(text)).toBeInTheDocument();
+  });
+});
+
+describe('ActivityFeed when the request rejects', () => {
+  const LOG = makeLog('TASK_UPDATED', {});
+
+  beforeAll(() => {
+    // Radix's scroll area creates one when the pointer enters it; jsdom has none.
+    globalThis.ResizeObserver ??= class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+  });
+
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function feed(open: boolean) {
+    return <ActivityFeed boardId="board-1" open={open} onOpenChange={vi.fn()} />;
+  }
+
+  it('shows the error state instead of loading forever, and Retry loads the feed', async () => {
+    vi.mocked(getActivityLogs).mockRejectedValueOnce(OFFLINE_ERROR);
+    vi.mocked(getActivityLogs).mockResolvedValue({ data: [LOG] });
+    const user = userEvent.setup();
+    render(feed(true));
+
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.getByText('Failed to load activity')).toBeInTheDocument();
+    expect(screen.queryByText('No activity yet')).not.toBeInTheDocument();
+    expect(screen.queryByText(OFFLINE_ERROR.message)).not.toBeInTheDocument();
+    expect(console.error).toHaveBeenCalled();
+
+    await user.click(retry);
+
+    expect(await screen.findByText('updated a task')).toBeInTheDocument();
+    expect(screen.queryByText('Failed to load activity')).not.toBeInTheDocument();
+  });
+
+  it('ignores a load that fails after a newer one succeeded', async () => {
+    let rejectStale!: (reason: unknown) => void;
+    vi.mocked(getActivityLogs).mockReturnValueOnce(
+      new Promise((_, reject) => {
+        rejectStale = reject;
+      }),
+    );
+    vi.mocked(getActivityLogs).mockResolvedValue({ data: [LOG] });
+    const { rerender } = render(feed(true));
+    rerender(feed(false));
+    rerender(feed(true));
+    await screen.findByText('updated a task');
+
+    await act(async () => rejectStale(OFFLINE_ERROR));
+
+    expect(screen.getByText('updated a task')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeInTheDocument();
   });
 });

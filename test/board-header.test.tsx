@@ -1,7 +1,13 @@
 import { useEffect, type Dispatch } from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+
+import {
+  OFFLINE_ERROR,
+  collectUnhandledRejections,
+  redirectErrorTo,
+} from './server-action-rejection';
 
 import type { RealtimeStatus } from '@/hooks/use-realtime';
 import type { BoardAction, BoardMemberWithProfile, BoardWithDetails } from '@/types';
@@ -97,14 +103,20 @@ function heading(): HTMLElement {
 /** A promise the test settles by hand, to observe state while a request is in flight. */
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
     resolve = res;
+    reject = rej;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
-async function rename(user: ReturnType<typeof userEvent.setup>, title: string): Promise<void> {
-  await user.click(screen.getByRole('button', { name: 'QA board' }));
+async function rename(
+  user: ReturnType<typeof userEvent.setup>,
+  title: string,
+  from = 'QA board',
+): Promise<void> {
+  await user.click(screen.getByRole('button', { name: from }));
   const input = screen.getByRole('textbox');
   await user.clear(input);
   await user.type(input, `${title}{Enter}`);
@@ -233,6 +245,152 @@ describe('BoardHeader', () => {
     // It sits in the stats line, so a long title cannot be squeezed by it.
     expect(status.parentElement).toHaveTextContent('0 columns · 0 tasks');
     expect(heading()).not.toContainElement(status);
+  });
+});
+
+describe('BoardHeader failed renames', () => {
+  let consoleError: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** What `useRealtime` dispatches after a refetch that found `title` on the board. */
+  function syncTitle({ board, captured }: ReturnType<typeof renderHeader>, title: string): void {
+    act(() =>
+      captured.dispatch?.({
+        type: 'SYNC_STATE',
+        payload: { meta: { title, description: null }, columns: [], members: board.members },
+      }),
+    );
+  }
+
+  it('reverts the title and toasts when the request rejects', async () => {
+    const request = deferred<never>();
+    updateBoard.mockReturnValue(request.promise);
+    const { user } = renderHeader();
+
+    await rename(user, 'Roadmap');
+    expect(heading()).toHaveTextContent('Roadmap');
+    await act(async () => request.reject(OFFLINE_ERROR));
+
+    expect(heading()).toHaveTextContent('QA board');
+    expect(toastError.mock.calls).toEqual([['Failed to update board']]);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(consoleError).toHaveBeenCalled();
+  });
+
+  it.each([
+    ['rejects', (request: ReturnType<typeof deferred>) => request.reject(OFFLINE_ERROR)],
+    [
+      'returns an error',
+      (request: ReturnType<typeof deferred>) =>
+        request.resolve({ error: 'Failed to update board' }),
+    ],
+  ])("keeps a collaborator's newer title when the rename %s", async (_, settle) => {
+    const request = deferred<unknown>();
+    updateBoard.mockReturnValue(request.promise);
+    const view = renderHeader();
+
+    await rename(view.user, 'Roadmap');
+    syncTitle(view, 'Renamed elsewhere');
+    await act(async () => settle(request));
+
+    expect(heading()).toHaveTextContent('Renamed elsewhere');
+    expect(toastError.mock.calls).toEqual([['Failed to update board']]);
+  });
+
+  it('reverts to the saved title, not to an earlier rename that also failed', async () => {
+    const first = deferred<never>();
+    const second = deferred<never>();
+    updateBoard.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const { user } = renderHeader();
+
+    await rename(user, 'Roadmap');
+    await rename(user, 'Launch plan', 'Roadmap');
+
+    // The first failure must not pull the title out from under the second rename.
+    await act(async () => first.reject(OFFLINE_ERROR));
+    expect(heading()).toHaveTextContent('Launch plan');
+
+    await act(async () => second.reject(OFFLINE_ERROR));
+    expect(heading()).toHaveTextContent('QA board');
+    expect(toastError).toHaveBeenCalledTimes(2);
+  });
+
+  it('reverts to an earlier rename that was saved', async () => {
+    const { board, user } = renderHeader();
+    updateBoard.mockResolvedValueOnce({ data: { ...board, title: 'Roadmap' } });
+    await rename(user, 'Roadmap');
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith('Board updated'));
+
+    updateBoard.mockRejectedValueOnce(OFFLINE_ERROR);
+    await rename(user, 'Launch plan', 'Roadmap');
+
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith('Failed to update board'));
+    expect(heading()).toHaveTextContent('Roadmap');
+  });
+});
+
+describe('BoardHeader delete board', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function confirmDelete(user: ReturnType<typeof userEvent.setup>): Promise<void> {
+    await user.click(screen.getByRole('button', { name: 'Board actions' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Delete board' }));
+    await user.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Delete board' }),
+    );
+  }
+
+  it('toasts and closes the dialog when the delete returns an error', async () => {
+    deleteBoard.mockResolvedValue({ error: 'Forbidden' });
+    const { user } = renderHeader();
+
+    await confirmDelete(user);
+
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith('Forbidden'));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+  });
+
+  it('toasts, closes the dialog and can retry when the request rejects', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    deleteBoard.mockRejectedValue(OFFLINE_ERROR);
+    const { user } = renderHeader();
+
+    await confirmDelete(user);
+
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    expect(toastError.mock.calls).toEqual([['Failed to delete board']]);
+    expect(consoleError).toHaveBeenCalled();
+
+    await confirmDelete(user);
+    await waitFor(() => expect(deleteBoard).toHaveBeenCalledTimes(2));
+  });
+
+  it('passes the redirect of a successful delete on to the router, with no error toast', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const unhandled = collectUnhandledRejections();
+    const redirectError = redirectErrorTo('/boards');
+    deleteBoard.mockRejectedValue(redirectError);
+    const { user } = renderHeader();
+
+    await confirmDelete(user);
+
+    await waitFor(() => expect(unhandled).toEqual([redirectError]));
+    expect(toastError).not.toHaveBeenCalled();
+    expect(consoleError).not.toHaveBeenCalled();
   });
 });
 
