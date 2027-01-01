@@ -26,7 +26,7 @@ import {
 import { MEMBER_PROFILE_INCLUDE, PUBLIC_PROFILE_SELECT } from '@/types/board';
 import type { ActionResult } from '@/lib/auth/require-access';
 import type { BoardMemberWithProfile, BoardWithDetails } from '@/types';
-import type { Board } from '@prisma/client';
+import type { Board, BoardMember, Prisma } from '@prisma/client';
 
 /** Gap between adjacent positions; see the fractional-ordering note in task-actions.ts. */
 const POSITION_STEP = 1000;
@@ -177,6 +177,18 @@ export async function addBoardMember(
   }
 }
 
+/**
+ * Deletes a membership and unassigns that user's tasks on that board only. Takes the
+ * caller's transaction client so both writes commit or roll back together.
+ */
+async function endMembership(
+  tx: Prisma.TransactionClient,
+  { id, boardId, userId }: Pick<BoardMember, 'id' | 'boardId' | 'userId'>,
+): Promise<void> {
+  await tx.boardMember.delete({ where: { id } });
+  await tx.task.updateMany({ where: { boardId, assigneeId: userId }, data: { assigneeId: null } });
+}
+
 export async function removeBoardMember(
   boardId: string,
   userId: string,
@@ -202,7 +214,7 @@ export async function removeBoardMember(
         }
       }
 
-      await tx.boardMember.delete({ where: { id: target.id } });
+      await endMembership(tx, { id: target.id, boardId: id, userId: targetUserId });
       return target.id;
     });
 
@@ -287,7 +299,7 @@ export async function leaveBoard(boardId: string): Promise<ActionResult<{ id: st
           throw new PublicError('Cannot leave as the last owner — promote another owner first');
         }
       }
-      await tx.boardMember.delete({ where: { id: membership.id } });
+      await endMembership(tx, { id: membership.id, boardId: id, userId: user.id });
     });
 
     await logActivity({

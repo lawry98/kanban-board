@@ -50,6 +50,7 @@ function joinUrl(token: string): string {
 export function ShareBoardDialog({ boardId, open, onOpenChange }: ShareBoardDialogProps) {
   const { dispatch } = useBoardContext();
   const [invitations, setInvitations] = useState<Invitation[] | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [linkRole, setLinkRole] = useState<LinkRole>('EDITOR');
   const [creating, setCreating] = useState(false);
   const [revoking, setRevoking] = useState<string | null>(null);
@@ -66,31 +67,47 @@ export function ShareBoardDialog({ boardId, open, onOpenChange }: ShareBoardDial
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    void getInvitations(boardId).then((result) => {
-      if (cancelled) return;
-      if ('error' in result && result.error) {
+    async function loadInvitations() {
+      try {
+        const result = await getInvitations(boardId);
+        if (cancelled) return;
+        if (result.data) {
+          setInvitations(result.data);
+          return;
+        }
         toast.error(result.error);
-        setInvitations([]);
-        return;
+      } catch (err) {
+        if (cancelled) return;
+        console.error('getInvitations failed:', err);
+        toast.error('Failed to load invite links');
       }
-      setInvitations('data' in result && result.data ? result.data : []);
-    });
+      // Not an empty list: that would say there are no active links when there may be.
+      setLoadFailed(true);
+    }
+    void loadInvitations();
     return () => {
       cancelled = true;
+      setLoadFailed(false);
     };
   }, [open, boardId]);
 
   const handleCreate = useCallback(async () => {
     setCreating(true);
-    const result = await createInvitation(boardId, { role: linkRole });
-    setCreating(false);
-    if (result.error || !result.data) {
-      toast.error(result.error ?? 'Failed to create invite link');
-      return;
+    try {
+      const result = await createInvitation(boardId, { role: linkRole });
+      if (result.error || !result.data) {
+        toast.error(result.error ?? 'Failed to create invite link');
+        return;
+      }
+      const created = result.data;
+      setInvitations((prev) => [created, ...(prev ?? [])]);
+      toast.success('Invite link created');
+    } catch (err) {
+      console.error('createInvitation failed:', err);
+      toast.error('Failed to create invite link');
+    } finally {
+      setCreating(false);
     }
-    const created = result.data;
-    setInvitations((prev) => [created, ...(prev ?? [])]);
-    toast.success('Invite link created');
   }, [boardId, linkRole]);
 
   const handleCopy = useCallback(async (invitation: Invitation) => {
@@ -105,33 +122,45 @@ export function ShareBoardDialog({ boardId, open, onOpenChange }: ShareBoardDial
 
   const handleRevoke = useCallback(async (invitationId: string) => {
     setRevoking(invitationId);
-    const result = await revokeInvitation(invitationId);
-    setRevoking(null);
-    if (result.error) {
-      toast.error(result.error);
-      return;
+    try {
+      const result = await revokeInvitation(invitationId);
+      if (result.error) {
+        toast.error(result.error);
+        return;
+      }
+      setInvitations((prev) => (prev ?? []).filter((i) => i.id !== invitationId));
+      toast.success('Invite link revoked');
+    } catch (err) {
+      console.error('revokeInvitation failed:', err);
+      toast.error('Failed to revoke invite link');
+    } finally {
+      setRevoking(null);
     }
-    setInvitations((prev) => (prev ?? []).filter((i) => i.id !== invitationId));
-    toast.success('Invite link revoked');
   }, []);
 
   async function handleAddByEmail(e: React.FormEvent) {
     e.preventDefault();
     if (!email.trim()) return;
     setAdding(true);
-    const result = await addBoardMember(boardId, { email: email.trim(), role: emailRole });
-    setAdding(false);
-    if (result.error) {
-      toast.error(result.error);
-      return;
+    try {
+      const result = await addBoardMember(boardId, { email: email.trim(), role: emailRole });
+      if (result.error) {
+        toast.error(result.error);
+        return;
+      }
+      // The provider seeds its reducer from `board` only once, so `revalidatePath`
+      // never reaches local state — dispatch, or the member waits for a resync.
+      if (result.data) {
+        dispatch({ type: 'ADD_MEMBER', payload: result.data });
+      }
+      toast.success(`${email.trim()} added to the board`);
+      setEmail('');
+    } catch (err) {
+      console.error('addBoardMember failed:', err);
+      toast.error('Failed to add member');
+    } finally {
+      setAdding(false);
     }
-    // The provider seeds its reducer from `board` only once, so `revalidatePath`
-    // never reaches local state — dispatch, or the member waits for a resync.
-    if (result.data) {
-      dispatch({ type: 'ADD_MEMBER', payload: result.data });
-    }
-    toast.success(`${email.trim()} added to the board`);
-    setEmail('');
   }
 
   return (
@@ -181,12 +210,17 @@ export function ShareBoardDialog({ boardId, open, onOpenChange }: ShareBoardDial
 
             <div className="space-y-2">
               <Label className="text-muted-foreground text-xs">Active links</Label>
-              {invitations === null ? (
-                <p className="text-muted-foreground py-4 text-center text-sm">Loading…</p>
-              ) : invitations.length === 0 ? (
-                <p className="text-muted-foreground py-4 text-center text-sm">
-                  No active invite links.
+              {loadFailed && (
+                <p className="text-destructive py-4 text-center text-sm">
+                  Couldn&apos;t load invite links. Close and reopen this dialog to try again.
                 </p>
+              )}
+              {invitations === null || invitations.length === 0 ? (
+                !loadFailed && (
+                  <p className="text-muted-foreground py-4 text-center text-sm">
+                    {invitations === null ? 'Loading…' : 'No active invite links.'}
+                  </p>
+                )
               ) : (
                 <ul className="space-y-2">
                   {invitations.map((invitation) => {

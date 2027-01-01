@@ -8,7 +8,8 @@ export const NONCE_HEADER = 'x-nonce';
 /**
  * Ships Report-Only until a browser pass confirms no violations on every flow
  * (auth, OAuth, board, drag-and-drop, Realtime, avatars). Flip to `false` to enforce.
- * Next extracts the nonce from either header (app-render.js), so nothing else changes.
+ * Next extracts the nonce from either header (get-script-nonce-from-header.js), so nothing
+ * else changes.
  */
 export const CSP_REPORT_ONLY = true;
 

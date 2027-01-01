@@ -21,20 +21,26 @@ export function JoinButton({ token }: JoinButtonProps) {
   const [isPending, startTransition] = useTransition();
   const [submitting, setSubmitting] = useState(false);
 
-  function handleJoin() {
+  async function handleJoin() {
     setSubmitting(true);
-    void acceptInvitation(token).then((result) => {
+    try {
+      const result = await acceptInvitation(token);
       if (result.error || !result.data) {
         toast.error(result.error ?? 'Failed to join board');
         setSubmitting(false);
         return;
       }
+      const { boardId } = result.data;
       // Keep the button disabled through the navigation.
       startTransition(() => {
-        router.push(`/board/${result.data.boardId}`);
+        router.push(`/board/${boardId}`);
         router.refresh();
       });
-    });
+    } catch (err) {
+      console.error('acceptInvitation failed:', err);
+      toast.error('Failed to join board');
+      setSubmitting(false);
+    }
   }
 
   const busy = submitting || isPending;

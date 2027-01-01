@@ -113,21 +113,29 @@ export function ActivityFeed({ boardId, open, onOpenChange }: ActivityFeedProps)
   // The sheet is opened by the parent (BoardHeader → setActivityOpen(true)), and Radix's
   // onOpenChange only fires for *internally* initiated changes, so the fetch keys off the
   // `open` prop itself. `cancelled` drops a stale response when the board changes or the
-  // sheet closes mid-flight — the state updates all land in the .then() continuation, never
+  // sheet closes mid-flight — the state updates all land after the await, never
   // synchronously in the effect body.
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    void getActivityLogs(boardId).then((result) => {
-      if (cancelled) return;
-      if ('error' in result && result.error) {
-        // A failed load must not be indistinguishable from an empty feed.
-        setError(result.error);
-        return;
+    async function loadLogs() {
+      try {
+        const result = await getActivityLogs(boardId);
+        if (cancelled) return;
+        if (result.error) {
+          // A failed load must not be indistinguishable from an empty feed.
+          setError(result.error);
+          return;
+        }
+        setError(null);
+        setLogs(result.data ?? []);
+      } catch (err) {
+        if (cancelled) return;
+        console.error('getActivityLogs failed:', err);
+        setError('Failed to load activity');
       }
-      setError(null);
-      setLogs('data' in result && result.data ? result.data : []);
-    });
+    }
+    void loadLogs();
     return () => {
       cancelled = true;
     };

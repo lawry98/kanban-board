@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { unstable_rethrow } from 'next/navigation';
 import { LogOut } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -53,41 +54,63 @@ export function MembersDialog({ open, onOpenChange }: MembersDialogProps) {
 
   async function handleRoleChange(userId: string, role: EditableRole) {
     setPendingUserId(userId);
-    const result = await changeMemberRole(board.id, userId, { role });
-    setPendingUserId(null);
-    if (result.error) {
-      toast.error(result.error);
-      return;
+    try {
+      const result = await changeMemberRole(board.id, userId, { role });
+      if (result.error) {
+        toast.error(result.error);
+        return;
+      }
+      // The provider seeds its reducer from `board` only once, so `revalidatePath`
+      // never reaches local state — dispatch, or the row waits for a resync.
+      if (result.data) {
+        dispatch({ type: 'UPDATE_MEMBER', payload: result.data });
+      }
+      toast.success('Role updated');
+    } catch (err) {
+      console.error('changeMemberRole failed:', err);
+      toast.error('Failed to change member role');
+    } finally {
+      setPendingUserId(null);
     }
-    // The provider seeds its reducer from `board` only once, so `revalidatePath`
-    // never reaches local state — dispatch, or the row waits for a resync.
-    if (result.data) {
-      dispatch({ type: 'UPDATE_MEMBER', payload: result.data });
-    }
-    toast.success('Role updated');
   }
 
   async function handleRemove(userId: string) {
     setPendingUserId(userId);
-    const result = await removeBoardMember(board.id, userId);
-    setPendingUserId(null);
-    if (result.error) {
-      toast.error(result.error);
-      return;
+    try {
+      const result = await removeBoardMember(board.id, userId);
+      if (result.error) {
+        toast.error(result.error);
+        return;
+      }
+      if (result.data) {
+        dispatch({ type: 'REMOVE_MEMBER', payload: { memberId: result.data.id } });
+      }
+      toast.success('Member removed');
+    } catch (err) {
+      console.error('removeBoardMember failed:', err);
+      toast.error('Failed to remove member');
+    } finally {
+      setPendingUserId(null);
     }
-    if (result.data) {
-      dispatch({ type: 'REMOVE_MEMBER', payload: { memberId: result.data.id } });
-    }
-    toast.success('Member removed');
   }
 
   async function handleLeave() {
     setLeaving(true);
-    // On success leaveBoard redirects to /boards server-side; only a failure
-    // (e.g. last owner) returns here with an error to surface.
-    const result = await leaveBoard(board.id);
-    if (result?.error) {
-      toast.error(result.error);
+    try {
+      // On success leaveBoard redirects to /boards server-side; only a failure
+      // (e.g. last owner) returns here with an error to surface.
+      const result = await leaveBoard(board.id);
+      if (result?.error) {
+        toast.error(result.error);
+        setLeaving(false);
+      }
+    } catch (err) {
+      // Next delivers that redirect as a rejection, not a failure. Rethrown, it goes to
+      // `unhandledrejection`, where Next's router picks it up. `leaving` stays set until the
+      // navigation unmounts the board.
+      unstable_rethrow(err);
+      console.error('leaveBoard failed:', err);
+      toast.error('Failed to leave board');
       setLeaving(false);
     }
   }

@@ -1,15 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
+import { OFFLINE_ERROR } from './server-action-rejection';
+
 import type { BoardMemberWithProfile, BoardWithDetails } from '@/types';
-import type { Role } from '@prisma/client';
+import type { Invitation, Role } from '@prisma/client';
 
 // Hoisted so the vi.mock factories (themselves hoisted to the top of the file) can
 // close over these spies without a "used before initialization" error.
-const { addBoardMember, getInvitations, toastError, toastSuccess } = vi.hoisted(() => ({
+const {
+  addBoardMember,
+  createInvitation,
+  getInvitations,
+  revokeInvitation,
+  toastError,
+  toastSuccess,
+} = vi.hoisted(() => ({
   addBoardMember: vi.fn(),
+  createInvitation: vi.fn(),
   getInvitations: vi.fn(),
+  revokeInvitation: vi.fn(),
   toastError: vi.fn(),
   toastSuccess: vi.fn(),
 }));
@@ -20,8 +31,8 @@ vi.mock('sonner', () => ({ toast: { error: toastError, success: toastSuccess } }
 vi.mock('@/app/actions/board-actions', () => ({ addBoardMember }));
 vi.mock('@/app/actions/invitation-actions', () => ({
   getInvitations,
-  createInvitation: vi.fn(),
-  revokeInvitation: vi.fn(),
+  createInvitation,
+  revokeInvitation,
 }));
 
 import { ShareBoardDialog } from '@/components/board/share-board-dialog';
@@ -163,5 +174,133 @@ describe('ShareBoardDialog — invite link expiry', () => {
 
     expect(await screen.findByText('Expires in 7 days')).toBeInTheDocument();
     expect(screen.getByText('Links expire after 7 days.')).toBeInTheDocument();
+  });
+});
+
+describe('ShareBoardDialog when the request rejects', () => {
+  const INVITATION: Invitation = {
+    id: 'inv-1',
+    boardId: 'board-1',
+    role: 'EDITOR',
+    token: 'tok_abc',
+    email: null,
+    invitedBy: 'user-1',
+    expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+    revokedAt: null,
+    createdAt: EPOCH,
+  };
+  const LOAD_FAILED = /couldn.t load invite links/i;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    getInvitations.mockResolvedValue({ data: [INVITATION] });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function dialog(open: boolean) {
+    return (
+      <BoardProvider board={board} currentUserId="user-1" userRole="OWNER">
+        <MemberNames />
+        <ShareBoardDialog boardId="board-1" open={open} onOpenChange={vi.fn()} />
+      </BoardProvider>
+    );
+  }
+
+  it.each([
+    ['rejects', () => Promise.reject(OFFLINE_ERROR)],
+    ['returns an error', () => Promise.resolve({ error: 'Failed to load invite links' })],
+  ])('toasts and does not claim there are no links when the load %s', async (_, respond) => {
+    getInvitations.mockImplementation(respond);
+    render(dialog(true));
+
+    await waitFor(() => expect(toastError.mock.calls).toEqual([['Failed to load invite links']]));
+    expect(await screen.findByText(LOAD_FAILED)).toBeInTheDocument();
+    expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+    expect(screen.queryByText('No active invite links.')).not.toBeInTheDocument();
+  });
+
+  it('does not repeat an earlier "no links" answer when the reload fails', async () => {
+    getInvitations.mockResolvedValueOnce({ data: [] }).mockRejectedValueOnce(OFFLINE_ERROR);
+    const { rerender } = render(dialog(true));
+    await screen.findByText('No active invite links.');
+
+    rerender(dialog(false));
+    rerender(dialog(true));
+
+    expect(await screen.findByText(LOAD_FAILED)).toBeInTheDocument();
+    expect(screen.queryByText('No active invite links.')).not.toBeInTheDocument();
+  });
+
+  it('loads again on reopen after a failed load', async () => {
+    getInvitations.mockRejectedValueOnce(OFFLINE_ERROR);
+    const { rerender } = render(dialog(true));
+    await screen.findByText(LOAD_FAILED);
+
+    rerender(dialog(false));
+    rerender(dialog(true));
+
+    expect(await screen.findByDisplayValue(/tok_abc$/)).toBeInTheDocument();
+    expect(screen.queryByText(LOAD_FAILED)).not.toBeInTheDocument();
+  });
+
+  it('ignores a load that fails after a newer one succeeded', async () => {
+    let rejectStale!: (reason: unknown) => void;
+    getInvitations.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        rejectStale = reject;
+      }),
+    );
+    const { rerender } = render(dialog(true));
+    rerender(dialog(false));
+    rerender(dialog(true));
+    await screen.findByDisplayValue(/tok_abc$/);
+
+    await act(async () => rejectStale(OFFLINE_ERROR));
+
+    expect(screen.getByDisplayValue(/tok_abc$/)).toBeInTheDocument();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it('toasts and re-enables Create link when the create rejects', async () => {
+    createInvitation.mockRejectedValue(OFFLINE_ERROR);
+    const user = userEvent.setup();
+    render(dialog(true));
+    await screen.findByDisplayValue(/tok_abc$/);
+
+    await user.click(screen.getByRole('button', { name: 'Create link' }));
+
+    await waitFor(() => expect(toastError.mock.calls).toEqual([['Failed to create invite link']]));
+    expect(screen.getByRole('button', { name: 'Create link' })).toBeEnabled();
+    expect(screen.getAllByRole('button', { name: 'Revoke invite link' })).toHaveLength(1);
+    expect(console.error).toHaveBeenCalled();
+  });
+
+  it('toasts, keeps the link and re-enables Revoke when the revoke rejects', async () => {
+    revokeInvitation.mockRejectedValue(OFFLINE_ERROR);
+    const user = userEvent.setup();
+    render(dialog(true));
+
+    await user.click(await screen.findByRole('button', { name: 'Revoke invite link' }));
+
+    await waitFor(() => expect(toastError.mock.calls).toEqual([['Failed to revoke invite link']]));
+    expect(screen.getByDisplayValue(/tok_abc$/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Revoke invite link' })).toBeEnabled();
+    expect(console.error).toHaveBeenCalled();
+  });
+
+  it('toasts, keeps the email and re-enables Add member when the add rejects', async () => {
+    addBoardMember.mockRejectedValue(OFFLINE_ERROR);
+
+    await addByEmail('ada@example.com');
+
+    await waitFor(() => expect(toastError.mock.calls).toEqual([['Failed to add member']]));
+    expect(screen.getByRole('button', { name: 'Add member' })).toBeEnabled();
+    expect(screen.getByLabelText('Email')).toHaveValue('ada@example.com');
+    expect(memberNames()).toEqual(['Olive Owner']);
+    expect(console.error).toHaveBeenCalled();
   });
 });

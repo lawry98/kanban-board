@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
-import { boardReducer } from '@/contexts/board-context';
+import { boardReducer, findTaskPlacement } from '@/contexts/board-context';
 
 import type {
+  BoardAction,
   BoardMemberWithProfile,
   BoardState,
   ColumnWithTasks,
@@ -195,7 +196,6 @@ describe('boardReducer', () => {
         taskId: 't3',
         fromColumnId: 'todo',
         toColumnId: 'todo',
-        fromIndex: 2,
         toIndex: 0,
       },
     });
@@ -212,7 +212,6 @@ describe('boardReducer', () => {
         taskId: 't1',
         fromColumnId: 'todo',
         toColumnId: 'done',
-        fromIndex: 0,
         toIndex: 0,
       },
     });
@@ -235,12 +234,167 @@ describe('boardReducer', () => {
         taskId: 'nope',
         fromColumnId: 'todo',
         toColumnId: 'done',
-        fromIndex: 0,
         toIndex: 0,
       },
     });
 
     expect(result).toBe(state);
+  });
+
+  it('MOVE_TASK moves the dragged task even if a mid-drag sync shifted the list', () => {
+    // t1 was picked up at the top, then a sync put t2 above it.
+    const state: BoardState = { ...makeState(), columns: [makeColumn('todo', ['t2', 't1', 't3'])] };
+
+    const result = boardReducer(state, {
+      type: 'MOVE_TASK',
+      payload: { taskId: 't1', fromColumnId: 'todo', toColumnId: 'todo', toIndex: 2 },
+    });
+
+    expect(layout(result)).toEqual({ todo: ['t2', 't3', 't1'] });
+  });
+
+  it('MOVE_TASK keeps the task when the target column is gone', () => {
+    const state = makeState();
+
+    const result = boardReducer(state, {
+      type: 'MOVE_TASK',
+      payload: { taskId: 't1', fromColumnId: 'todo', toColumnId: 'gone', toIndex: 0 },
+    });
+
+    expect(result).toBe(state);
+  });
+
+  describe('REVERT_MOVE', () => {
+    /** Moves a task and returns the state after it, plus the revert that undoes it. */
+    function move(state: BoardState, taskId: string, toColumnId: string, toIndex: number) {
+      const from = findTaskPlacement(state, taskId);
+      if (!from) throw new Error(`${taskId} is not on the board`);
+      const moved = boardReducer(state, {
+        type: 'MOVE_TASK',
+        payload: { taskId, fromColumnId: from.columnId, toColumnId, toIndex },
+      });
+      const to = findTaskPlacement(moved, taskId);
+      if (!to) throw new Error(`${taskId} was lost by the move`);
+      const revert: BoardAction = { type: 'REVERT_MOVE', payload: { taskId, from, to } };
+      return { moved, revert };
+    }
+
+    function taskIn(state: BoardState, taskId: string): TaskWithAssignee | undefined {
+      return state.columns.flatMap((col) => col.tasks).find((task) => task.id === taskId);
+    }
+
+    it.each([
+      { name: 'within a column', toColumnId: 'todo', toIndex: 2 },
+      { name: 'across columns', toColumnId: 'done', toIndex: 1 },
+    ])('restores the exact stored placement $name', ({ toColumnId, toIndex }) => {
+      const state = makeState();
+      const { moved, revert } = move(state, 't1', toColumnId, toIndex);
+
+      const result = boardReducer(moved, revert);
+
+      // Same column, position and every other field, so the next sync finds nothing to change.
+      expect(result).toEqual(state);
+      expect(boardReducer(result, { type: 'SYNC_STATE', payload: makeState() })).toBe(result);
+      // Every other card keeps its reference, and the input is not mutated.
+      expect(taskIn(result, 't2')).toBe(taskIn(state, 't2'));
+      expect(taskIn(result, 'd1')).toBe(taskIn(state, 'd1'));
+      expect(findTaskPlacement(moved, 't1')).toEqual(
+        expect.objectContaining({ columnId: toColumnId, index: toIndex }),
+      );
+    });
+
+    it('leaves columns the move did not touch alone', () => {
+      const state = makeState();
+      const { moved, revert } = move(state, 't1', 'todo', 2);
+
+      expect(boardReducer(moved, revert).columns[1]).toBe(state.columns[1]);
+    });
+
+    it('does nothing once a sync has put the card back', () => {
+      const { moved, revert } = move(makeState(), 't1', 'todo', 2);
+      const synced = boardReducer(moved, { type: 'SYNC_STATE', payload: makeState() });
+
+      expect(boardReducer(synced, revert)).toBe(synced);
+    });
+
+    it('does nothing when the card has been deleted', () => {
+      const { moved, revert } = move(makeState(), 't1', 'done', 0);
+      const deleted = boardReducer(moved, {
+        type: 'DELETE_TASK',
+        payload: { taskId: 't1', columnId: 'done' },
+      });
+
+      expect(boardReducer(deleted, revert)).toBe(deleted);
+    });
+
+    it('does nothing when the target column, and the card with it, has been deleted', () => {
+      const { moved, revert } = move(makeState(), 't1', 'done', 0);
+      const deleted = boardReducer(moved, {
+        type: 'DELETE_COLUMN',
+        payload: { columnId: 'done' },
+      });
+
+      expect(boardReducer(deleted, revert)).toBe(deleted);
+    });
+
+    it('leaves the card where it is when the source column has been deleted', () => {
+      const { moved, revert } = move(makeState(), 't1', 'done', 0);
+      const deleted = boardReducer(moved, {
+        type: 'DELETE_COLUMN',
+        payload: { columnId: 'todo' },
+      });
+
+      expect(boardReducer(deleted, revert)).toBe(deleted);
+      expect(layout(deleted)).toEqual({ done: ['t1', 'd1'] });
+    });
+
+    it('keeps position order when cards were added to and removed from the source column', () => {
+      const { moved, revert } = move(makeState(), 't2', 'done', 1);
+      const removed = boardReducer(moved, {
+        type: 'DELETE_TASK',
+        payload: { taskId: 't1', columnId: 'todo' },
+      });
+      const changed = boardReducer(removed, {
+        type: 'ADD_TASK',
+        payload: makeTask('t4', 'todo', 3),
+      });
+
+      expect(layout(boardReducer(changed, revert))).toEqual({
+        todo: ['t2', 't3', 't4'],
+        done: ['d1'],
+      });
+    });
+
+    it('keeps an edit made to the card while the move was saving', () => {
+      const { moved, revert } = move(makeState(), 't1', 'done', 0);
+      const edited = boardReducer(moved, {
+        type: 'UPDATE_TASK',
+        payload: { id: 't1', title: 'Renamed' },
+      });
+
+      expect(taskIn(boardReducer(edited, revert), 't1')).toMatchObject({
+        title: 'Renamed',
+        columnId: 'todo',
+        position: 0,
+      });
+    });
+
+    it('uses the old index to order cards whose positions tie', () => {
+      // Two tasks created at the same moment can be stored with the same position.
+      const tied: BoardState = {
+        ...makeState(),
+        columns: [
+          {
+            ...makeColumn('todo', []),
+            tasks: ['t1', 't2', 't3'].map((t) => makeTask(t, 'todo', 5)),
+          },
+          makeColumn('done', []),
+        ],
+      };
+      const { moved, revert } = move(tied, 't2', 'done', 0);
+
+      expect(layout(boardReducer(moved, revert))).toEqual({ todo: ['t1', 't2', 't3'], done: [] });
+    });
   });
 
   it('ADD_COLUMN and DELETE_COLUMN add and remove columns', () => {
@@ -332,6 +486,79 @@ describe('boardReducer', () => {
       });
 
       expect(result.members.map((m) => m.id)).toEqual(['m1']);
+    });
+
+    describe('REMOVE_MEMBER with assigned tasks', () => {
+      function assign(task: TaskWithAssignee, userId: string): TaskWithAssignee {
+        return {
+          ...task,
+          assigneeId: userId,
+          assignee: { id: userId, fullName: `User ${userId}`, avatarUrl: null },
+        };
+      }
+
+      /** t1 and d1 belong to u2, t2 to u1, t3 to nobody; `idle` holds none of u2's tasks. */
+      function makeAssignedState(): BoardState {
+        const { columns, members, meta } = makeMemberState();
+        const [todo, done] = columns;
+        const [t1, t2, t3] = todo.tasks;
+        return {
+          meta,
+          members,
+          columns: [
+            { ...todo, tasks: [assign(t1, 'u2'), assign(t2, 'u1'), t3] },
+            { ...done, tasks: [assign(done.tasks[0], 'u2')] },
+            { ...makeColumn('idle', ['i1']), tasks: [assign(makeTask('i1', 'idle', 0), 'u1')] },
+          ],
+        };
+      }
+
+      it("clears the assignee on that member's tasks in every column", () => {
+        const state = makeAssignedState();
+
+        // `memberId` is the membership row's id; tasks point at its user.
+        const result = boardReducer(state, {
+          type: 'REMOVE_MEMBER',
+          payload: { memberId: 'm2' },
+        });
+
+        expect(result.columns[0].tasks[0]).toEqual({
+          ...state.columns[0].tasks[0],
+          assigneeId: null,
+          assignee: null,
+        });
+        expect(result.columns[1].tasks[0]).toMatchObject({ assigneeId: null, assignee: null });
+        expect(layout(result)).toEqual(layout(state));
+        expect(state.columns[0].tasks[0].assigneeId).toBe('u2');
+      });
+
+      it('keeps the reference of every task and column it does not change', () => {
+        const state = makeAssignedState();
+
+        const result = boardReducer(state, {
+          type: 'REMOVE_MEMBER',
+          payload: { memberId: 'm2' },
+        });
+
+        expect(result.columns[0].tasks[1]).toBe(state.columns[0].tasks[1]);
+        expect(result.columns[0].tasks[2]).toBe(state.columns[0].tasks[2]);
+        expect(result.columns[2]).toBe(state.columns[2]);
+      });
+
+      it('keeps the columns reference when the member has no tasks', () => {
+        const state: BoardState = {
+          ...makeAssignedState(),
+          members: [...makeMemberState().members, makeMember('m3', 'u3', 'VIEWER')],
+        };
+
+        const result = boardReducer(state, {
+          type: 'REMOVE_MEMBER',
+          payload: { memberId: 'm3' },
+        });
+
+        expect(result.members.map((m) => m.id)).toEqual(['m1', 'm2']);
+        expect(result.columns).toBe(state.columns);
+      });
     });
 
     it('ADD_MEMBER is a no-op when a sync already holds the member', () => {

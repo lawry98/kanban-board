@@ -1,19 +1,28 @@
 import { useEffect, type Dispatch } from 'react';
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+
+import {
+  OFFLINE_ERROR,
+  collectUnhandledRejections,
+  redirectErrorTo,
+} from './server-action-rejection';
 
 import type { BoardAction, BoardMemberWithProfile, BoardWithDetails } from '@/types';
 import type { Role } from '@prisma/client';
 
 // Hoisted so the vi.mock factories (themselves hoisted to the top of the file) can
 // close over these spies without a "used before initialization" error.
-const { changeMemberRole, removeBoardMember, toastError, toastSuccess } = vi.hoisted(() => ({
-  changeMemberRole: vi.fn(),
-  removeBoardMember: vi.fn(),
-  toastError: vi.fn(),
-  toastSuccess: vi.fn(),
-}));
+const { changeMemberRole, removeBoardMember, leaveBoard, toastError, toastSuccess } = vi.hoisted(
+  () => ({
+    changeMemberRole: vi.fn(),
+    removeBoardMember: vi.fn(),
+    leaveBoard: vi.fn(),
+    toastError: vi.fn(),
+    toastSuccess: vi.fn(),
+  }),
+);
 
 vi.mock('sonner', () => ({ toast: { error: toastError, success: toastSuccess } }));
 // Required, not optional: without this the test imports the real `'use server'`
@@ -21,7 +30,7 @@ vi.mock('sonner', () => ({ toast: { error: toastError, success: toastSuccess } }
 vi.mock('@/app/actions/board-actions', () => ({
   changeMemberRole,
   removeBoardMember,
-  leaveBoard: vi.fn(),
+  leaveBoard,
 }));
 
 import { MembersDialog } from '@/components/board/members-dialog';
@@ -191,5 +200,99 @@ describe('MembersDialog', () => {
     expect(await screen.findByRole('alertdialog')).toHaveTextContent(
       'You will lose access to Renamed elsewhere.',
     );
+  });
+});
+
+describe('MembersDialog when the request rejects', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('toasts, keeps the old role and re-enables the row on a role change', async () => {
+    changeMemberRole.mockRejectedValue(OFFLINE_ERROR);
+    const { user } = renderDialog();
+
+    await chooseRole(user, 'Viewer');
+
+    await waitFor(() => expect(toastError.mock.calls).toEqual([['Failed to change member role']]));
+    const row = within(memberRow('Ada Lovelace'));
+    expect(row.getByRole('combobox')).toHaveTextContent('Editor');
+    expect(row.getByRole('combobox')).toBeEnabled();
+    expect(row.getByRole('button', { name: 'Remove' })).toBeEnabled();
+    expect(console.error).toHaveBeenCalled();
+  });
+
+  it('toasts, keeps the member and re-enables the row on a removal', async () => {
+    removeBoardMember.mockRejectedValue(OFFLINE_ERROR);
+    const { user } = renderDialog();
+
+    await user.click(within(memberRow('Ada Lovelace')).getByRole('button', { name: 'Remove' }));
+    await user.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Remove' }),
+    );
+
+    await waitFor(() => expect(toastError.mock.calls).toEqual([['Failed to remove member']]));
+    expect(memberNames()).toEqual(['Olive Owner (you)', 'Ada Lovelace']);
+    const row = within(memberRow('Ada Lovelace'));
+    expect(row.getByRole('button', { name: 'Remove' })).toBeEnabled();
+    expect(row.getByRole('combobox')).toBeEnabled();
+    expect(console.error).toHaveBeenCalled();
+  });
+});
+
+describe('MembersDialog leave board', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function confirmLeave(): Promise<void> {
+    const { user } = renderDialog('user-2', 'EDITOR');
+    await user.click(screen.getByRole('button', { name: 'Leave board' }));
+    await user.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Leave board' }),
+    );
+  }
+
+  it('shows the error and can retry when leaving is refused', async () => {
+    leaveBoard.mockResolvedValue({ error: 'Failed to leave board' });
+
+    await confirmLeave();
+
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith('Failed to leave board'));
+    expect(await screen.findByRole('button', { name: 'Leave board' })).toBeEnabled();
+  });
+
+  it('toasts and can retry when the request rejects', async () => {
+    leaveBoard.mockRejectedValue(OFFLINE_ERROR);
+
+    await confirmLeave();
+
+    await waitFor(() => expect(toastError.mock.calls).toEqual([['Failed to leave board']]));
+    expect(await screen.findByRole('button', { name: 'Leave board' })).toBeEnabled();
+    expect(console.error).toHaveBeenCalled();
+  });
+
+  it('passes the redirect of a successful leave on to the router, with no error toast', async () => {
+    const unhandled = collectUnhandledRejections();
+    const redirectError = redirectErrorTo('/boards');
+    leaveBoard.mockRejectedValue(redirectError);
+
+    await confirmLeave();
+
+    await waitFor(() => expect(unhandled).toEqual([redirectError]));
+    expect(toastError).not.toHaveBeenCalled();
+    expect(console.error).not.toHaveBeenCalled();
+    // Still leaving until the navigation unmounts the board: no second click.
+    expect(await screen.findByRole('button', { name: 'Leaving…' })).toBeDisabled();
   });
 });
