@@ -78,6 +78,12 @@ function TaskForm({ task, onClose }: TaskFormProps) {
     columnsRef.current = state.columns;
   }, [state.columns]);
 
+  /** `labels` plus whatever is typed in the label box: what Add and Save both go by. */
+  function labelsWithInput(): string[] {
+    const trimmed = labelInput.trim();
+    return trimmed && !labels.includes(trimmed) ? [...labels, trimmed] : labels;
+  }
+
   async function handleSave() {
     if (!title.trim()) {
       setTitleError(true);
@@ -91,8 +97,13 @@ function TaskForm({ task, onClose }: TaskFormProps) {
     if (title.trim() !== task.title) changes.title = title.trim();
     if (description !== (task.description ?? '')) changes.description = description || null;
     if (priority !== task.priority) changes.priority = priority as TaskWithAssignee['priority'];
-    if (labels.length !== task.labels.length || labels.some((l, i) => l !== task.labels[i])) {
-      changes.labels = labels;
+    // Text still in the label box counts. It stays there, so a failed save can be retried.
+    const nextLabels = labelsWithInput();
+    if (
+      nextLabels.length !== task.labels.length ||
+      nextLabels.some((l, i) => l !== task.labels[i])
+    ) {
+      changes.labels = nextLabels;
     }
     if (dueDate !== initialDueDate) changes.dueDate = dueDate || null;
     const nextAssigneeId = assigneeId === 'none' ? null : assigneeId;
@@ -151,10 +162,7 @@ function TaskForm({ task, onClose }: TaskFormProps) {
   }
 
   function addLabel() {
-    const trimmed = labelInput.trim();
-    if (trimmed && !labels.includes(trimmed)) {
-      setLabels([...labels, trimmed]);
-    }
+    setLabels(labelsWithInput());
     setLabelInput('');
   }
 
