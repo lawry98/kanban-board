@@ -28,9 +28,11 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   // Next 16: top-level option (moved out of `experimental` in v15.5+).
   typedRoutes: true,
-  // Next 16.3+: otherwise `next dev` upserts a generated block into CLAUDE.md whenever it
-  // detects an AI agent. CLAUDE.md is hand-maintained (see its header), so opt out.
+  // `next dev` otherwise writes generated blocks into AGENTS.md on every start (16.4+; 16.3
+  // wrote to CLAUDE.md). Agent docs here are hand-maintained, so opt out. The docs block and
+  // the upgrade-reminder block have separate switches.
   agentRules: false,
+  experimental: { agentUpgrade: false },
   images: {
     remotePatterns: [
       // Supabase Storage public objects (avatars, attachments).
