@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { DEFAULT_COLUMNS } from '@/lib/constants';
 import { parseCalendarDate } from '@/lib/dates';
+import { INVITATION_TTL_DAYS } from '@/lib/invitations';
 import { createBoardSchema } from '@/lib/validations/board';
 import { createTaskSchema } from '@/lib/validations/task';
 
@@ -11,6 +12,7 @@ import {
   DEMO_BOARD_DESCRIPTION,
   DEMO_BOARD_TITLE,
   DEMO_COLUMNS,
+  DEMO_INVITE_TTL_DAYS,
   addCalendarDays,
 } from '../scripts/seed/demo-board';
 import {
@@ -71,6 +73,9 @@ function createFakeDb({
     }),
     activityLog: strict('tx.activityLog', {
       createMany: vi.fn(async () => ({ count: 0 })),
+    }),
+    invitation: strict('tx.invitation', {
+      create: vi.fn(async () => ({ id: 'invitation-1' })),
     }),
   };
   const strictTx = strict('tx', tx);
@@ -223,6 +228,7 @@ describe('seedDemoBoard', () => {
     expect(tx.column.create).not.toHaveBeenCalled();
     expect(tx.task.createManyAndReturn).not.toHaveBeenCalled();
     expect(tx.activityLog.createMany).not.toHaveBeenCalled();
+    expect(tx.invitation.create).not.toHaveBeenCalled();
     expect(tx.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
       tx.board.findFirst.mock.invocationCallOrder[0],
     );
@@ -255,7 +261,13 @@ describe('seedDemoBoard', () => {
     const result = await seedDemoBoard(db, { email: 'alice@example.com' }, TODAY);
     expectOnlyAdvisoryLock(fake);
 
-    expect(result).toEqual({ status: 'created', boardId: BOARD_ID, columnCount: 4, taskCount: 12 });
+    expect(result).toEqual({
+      status: 'created',
+      boardId: BOARD_ID,
+      columnCount: 4,
+      taskCount: 12,
+      invite: { token: expect.any(String), expiresAt: expect.any(Date) },
+    });
 
     expect(tx.board.create).toHaveBeenCalledOnce();
     expect(tx.board.create).toHaveBeenCalledWith({
@@ -338,6 +350,31 @@ describe('seedDemoBoard', () => {
     expect(taskLogs.map((log) => (log.metadata as { title: string }).title)).toEqual(
       specs.map(({ spec }) => spec.title),
     );
+  });
+
+  it('creates one Editor invite that outlives the 7-day app links, and returns its token', async () => {
+    const { db, tx } = createFakeDb();
+
+    const before = Date.now();
+    const result = await seedDemoBoard(db, { userId: PROFILE_ID }, TODAY);
+    const after = Date.now();
+    if (result.status !== 'created') throw new Error('expected a fresh board');
+
+    const { token, expiresAt } = result.invite;
+    expect(tx.invitation.create).toHaveBeenCalledOnce();
+    expect(tx.invitation.create).toHaveBeenCalledWith({
+      data: { boardId: BOARD_ID, role: 'EDITOR', invitedBy: PROFILE_ID, token, expiresAt },
+    });
+    expect(token).toMatch(/^[\w-]{32}$/); // 24 random bytes, base64url
+
+    const ttl = DEMO_INVITE_TTL_DAYS * 24 * 60 * 60 * 1000;
+    expect(DEMO_INVITE_TTL_DAYS).toBeGreaterThan(INVITATION_TTL_DAYS);
+    expect(expiresAt.getTime()).toBeGreaterThanOrEqual(before + ttl);
+    expect(expiresAt.getTime()).toBeLessThanOrEqual(after + ttl);
+
+    const again = createFakeDb();
+    const second = await seedDemoBoard(again.db, { userId: PROFILE_ID }, TODAY);
+    expect(second.status === 'created' && second.invite.token).not.toBe(token);
   });
 
   it('stamps activity 1 ms apart: board first, then tasks in demo order, however rows come back', async () => {

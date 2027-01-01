@@ -11,7 +11,7 @@ Built with Next.js 16 (App Router), TypeScript, Prisma 7, and Supabase (Postgres
 <!-- TODO: replace the two placeholders below once the app is deployed and the invite link exists. -->
 
 - App: `https://YOUR-APP.vercel.app` _(placeholder — replace after first deploy)_
-- Demo invite link: `https://YOUR-APP.vercel.app/join/YOUR-INVITE-TOKEN` _(placeholder — replace with the Editor link from the maintainer steps below; invite links expire after 7 days)_
+- Demo invite link: `https://YOUR-APP.vercel.app/join/YOUR-INVITE-TOKEN` _(placeholder — replace with the Editor link from the maintainer steps below)_
 
 ### How a reviewer gets in
 
@@ -31,7 +31,7 @@ The demo board is shared by every reviewer. Edits are last-write-wins: if two pe
    DATABASE_URL='<production pooler URL>' ALLOW_DEMO_SEED=1 pnpm db:seed --email <your email>
    ```
    An inline `DATABASE_URL=…` lands in your shell history. To avoid that, `export` it first from a file or a password manager and drop the inline value; `unset DATABASE_URL` afterwards, or later commands in that shell hit production. Or prefix the command with a space, if your shell ignores such lines (zsh `setopt HIST_IGNORE_SPACE`, bash `HISTCONTROL=ignorespace`).
-3. Open "Demo — Website Launch", click **Share**, stay on the **Invite link** tab, leave the role on **Editor — can create and edit tasks**, and click **Create link**. Copy the link with the copy icon and paste it into this README. The link is public by design, so anyone who reads this README can join. It stops working 7 days after you create it (`INVITATION_TTL_DAYS` in `lib/invitations.ts`), so create a new one and update this README before you send the demo to anyone. If someone vandalises the board, revoke the link from the same dialog, reset the board (see [Demo data](#demo-data)) and publish a new link.
+3. Copy the `Editor invite link` the seed prints, put the app's URL in front of `/join/…`, and paste it into this README. It is also in the board's **Share** dialog. The link works for a year (`DEMO_INVITE_TTL_DAYS` in `scripts/seed/demo-board.ts`); links created in the Share dialog itself expire after 7 days. It is public by design, so anyone who reads this README can join. If someone vandalises the board, [reset it](#demo-data): that kills the old link and prints a new one.
 
 ## Screenshots
 
@@ -110,6 +110,7 @@ In the Supabase dashboard (Authentication → URL Configuration), add `http://lo
 - Title "Demo — Website Launch", with that user as its owner.
 - 4 columns (To Do, In Progress, Review, Done) and 12 tasks.
 - Tasks carry labels and priorities, most have a due date set relative to the day you run the seed (a few are overdue on purpose), and 7 of the 12 are assigned to the target user.
+- An Editor invite link that works for a year, so it can be published. Revoke it from the board's **Share** dialog if you don't want one.
 - A matching activity feed. No analytics events are written, so seeded data does not count as product activation.
 
 Pick the user with exactly one of:
@@ -122,8 +123,8 @@ ALLOW_DEMO_SEED=1 pnpm db:seed --user-id <uuid>
 - **Opt-in.** `ALLOW_DEMO_SEED=1` must be on the command line. The script checks it before `.env.local` loads, so a value in that file does not count. Without it the script refuses to run.
 - **Target database.** The first line it prints (to stderr) is `Seeding database at <host>:<port>`. A `DATABASE_URL` exported in your shell or set inline beats `.env.local`, so check that line before trusting the target. `.env.local` must still provide the two `NEXT_PUBLIC_SUPABASE_*` values, which `lib/env.ts` validates on import.
 - **The user must already exist.** Sign up in the app first; otherwise the script reports `No profile found` and writes nothing.
-- **Idempotent.** It only inserts. If that user already has a board titled "Demo — Website Launch", the script prints `Demo board already exists: <id> (nothing written).` and stops. A fresh run prints `Created demo board <id> with 4 columns and 12 tasks.` It never updates or deletes a row.
-- **Reset.** As the owner, open the board's `⋯` menu, choose **Delete board**, then run the seed again. Deleting a board also deletes its invite links, so create a new one and update the README.
+- **Idempotent.** It only inserts. If that user already has a board titled "Demo — Website Launch", the script prints `Demo board already exists: <id> (nothing written).` and stops. A fresh run prints `Created demo board <id> with 4 columns and 12 tasks.`, then the invite link and its expiry date. It never updates or deletes a row.
+- **Reset.** As the owner, open the board's `⋯` menu, choose **Delete board**, then run the seed again. Deleting a board also deletes its invite links, so update this README with the new link the seed prints. Do this once a year as well, before the link expires.
 
 `pnpm prisma db seed` is not configured; `pnpm db:seed` is the entry point.
 
@@ -161,7 +162,7 @@ Target: Vercel, with Supabase for the database and auth. Do these in order for t
 1. **Create a production Supabase project**, separate from the one in your `.env.local`, so demo visitors never touch development data.
    - Note the region you pick. Step 3 puts the Vercel functions next to it, and moving later means migrating to a new project.
    - In Integrations → Data API → Settings, keep `public` out of **Exposed schemas** and **Automatically expose new tables** off. The migrations already block that API; this is a second layer.
-   - On the Free plan, Supabase pauses a project after about a week without activity, which takes the demo down until you restore it from the dashboard. Free projects also get no automatic backups. Pro removes both limits.
+   - The Free plan is enough for this demo. Supabase pauses a Free project after about a week without activity, which takes the demo down until you restore it from the dashboard, so open the app before you send someone the link. Free projects also get no automatic backups; the demo board can always be seeded again.
 
    Source: Supabase docs, [Project pausing](https://supabase.com/docs/guides/platform/free-project-pausing) and [Database backups](https://supabase.com/docs/guides/platform/backups).
 

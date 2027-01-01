@@ -6,6 +6,13 @@ export const DEMO_BOARD_TITLE = 'Demo — Website Launch';
 export const DEMO_BOARD_DESCRIPTION =
   'Sample board created by pnpm db:seed. Drag cards between columns, open one to edit labels, due dates and assignees.';
 
+/**
+ * How long the seeded invite link works. Far longer than the app's own links
+ * (INVITATION_TTL_DAYS) because this one is published, e.g. in the README, and only opens
+ * the disposable demo board. Revoke it from the board's Share dialog.
+ */
+export const DEMO_INVITE_TTL_DAYS = 365;
+
 export interface DemoTaskSpec {
   title: string;
   description?: string;

@@ -72,6 +72,7 @@ lib/
 ├── drag-announcements.ts         # Screen-reader drag messages + drag-handle instructions — pure, no I/O
 ├── dom-ids.ts                    # Ids a closing dialog returns focus to (card, column menu, new-board buttons) + focusById
 ├── invitations.ts                # Invite TTL, expiry and email-binding checks — pure, no I/O
+├── invitation-token.ts           # `createInvitationToken` (node:crypto, so never import it into a client component)
 ├── rate-limit.ts                 # Postgres fixed-window limiter (`enforceRateLimit`); fails open
 ├── csp.ts                        # Per-request nonce Content-Security-Policy builder — pure
 ├── auth/require-access.ts        # Authorization guards + ActionResult + toActionError + logActivity
@@ -124,7 +125,7 @@ pnpm prisma format          # Format schema.prisma
 ALLOW_DEMO_SEED=1 pnpm db:seed --email <email>     # or --user-id <uuid>; user must already exist
 ```
 
-`pnpm db:seed` creates the "Demo — Website Launch" board (4 columns, 12 tasks) and is idempotent per user. The opt-in must be on the command line (it is checked before `.env.local` loads); the script prints the target DB host first, because a shell-exported `DATABASE_URL` beats `.env.local`. `pnpm prisma db seed` stays unconfigured — `pnpm db:seed` is the entry point.
+`pnpm db:seed` creates the "Demo — Website Launch" board (4 columns, 12 tasks) with a publishable Editor invite link that it prints, and is idempotent per user. The opt-in must be on the command line (it is checked before `.env.local` loads); the script prints the target DB host first, because a shell-exported `DATABASE_URL` beats `.env.local`. `pnpm prisma db seed` stays unconfigured — `pnpm db:seed` is the entry point.
 
 CI (`.github/workflows/ci.yml`) runs `prisma generate` → typecheck → `lint --max-warnings=0` → `format:check` → test → `build` (placeholder env). Any lint warning fails CI.
 
@@ -300,7 +301,7 @@ RLS is still not a second layer for Prisma traffic. Making it one would need a d
 - The signed-in bounce off `/login` and `/register` in `proxy.ts` only fires on document requests (`GET`/`HEAD`, via `isDocumentRequest`): a Server Action POSTs to the current URL, and an unconditional bounce would silently 307 that POST away before its body ever ran. Deny-by-default above is unaffected — it stays method-agnostic, and `test/proxy.test.ts` pins both.
 - `proxy.ts` sends a signed-out document request to `/login?next=<path+query>`, and the signed-in bounce off `/login` and `/register` honors a safe `next` (never another auth route). A Server Action POST gets no `next`.
 - **`sanitizeNext` (`lib/auth/redirects.ts`) is the single `next`-param guard**, used by `proxy.ts`, the OAuth callback (`app/auth/callback/route.ts`) and the login/register pages. It accepts same-origin relative paths only: control characters and backslashes are rejected outright, the rest is origin-checked by parsing it as a URL, and the parser's normalised path is what gets used. Never concatenate a raw `next` into a redirect.
-- Invite links expire 7 days after creation (`INVITATION_TTL_DAYS`; legacy rows with a null `expiresAt` lapse 7 days after `createdAt`). An invite bound to an `email` can only be accepted by a signed-in user whose email matches and has `email_confirmed_at` set (`lib/invitations.ts`). That proves ownership of the address **only while Supabase "Confirm email" is ON**; with it off, signup confirms immediately and anyone can register the invited address. Nothing in the UI sets `email` yet, so enable "Confirm email" before shipping bound invites.
+- Invite links expire 7 days after creation (`INVITATION_TTL_DAYS`; legacy rows with a null `expiresAt` lapse 7 days after `createdAt`). The one exception is the demo board's seeded link, which lasts `DEMO_INVITE_TTL_DAYS` (365) because it is published; only `pnpm db:seed` can create it, and no Server Action accepts a lifetime. An invite bound to an `email` can only be accepted by a signed-in user whose email matches and has `email_confirmed_at` set (`lib/invitations.ts`). That proves ownership of the address **only while Supabase "Confirm email" is ON**; with it off, signup confirms immediately and anyone can register the invited address. Nothing in the UI sets `email` yet, so enable "Confirm email" before shipping bound invites.
 - Env vars are validated in `lib/env.ts`; server-only secrets are never `NEXT_PUBLIC_`.
 
 ### Security headers & CSP

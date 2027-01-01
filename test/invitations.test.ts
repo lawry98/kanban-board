@@ -28,6 +28,9 @@ describe('invitationExpiry', () => {
     expect(INVITATION_TTL_DAYS).toBe(7);
     expect(invitationExpiry(NOW).getTime()).toBe(NOW.getTime() + 7 * DAY);
   });
+  it('takes a longer lifetime when asked for one', () => {
+    expect(invitationExpiry(NOW, 365).getTime()).toBe(NOW.getTime() + 365 * DAY);
+  });
 });
 
 describe('isInvitationActive', () => {

@@ -24,7 +24,9 @@ async function main(): Promise<void> {
     const result = await seedDemoBoard(prisma, target, localToday());
     process.stdout.write(
       result.status === 'created'
-        ? `Created demo board ${result.boardId} with ${result.columnCount} columns and ${result.taskCount} tasks.\n`
+        ? `Created demo board ${result.boardId} with ${result.columnCount} columns and ${result.taskCount} tasks.\n` +
+            // The seed doesn't know where the app is hosted, so the origin is left to the operator.
+            `Editor invite link, valid until ${result.invite.expiresAt.toISOString().slice(0, 10)}: <your app URL>/join/${result.invite.token}\n`
         : `Demo board already exists: ${result.boardId} (nothing written).\n`,
     );
   } finally {

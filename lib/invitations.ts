@@ -4,11 +4,18 @@ import type { User } from '@supabase/supabase-js';
 /** How long a newly created invite link stays usable. */
 export const INVITATION_TTL_DAYS = 7;
 
-const INVITATION_TTL_MS = INVITATION_TTL_DAYS * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const INVITATION_TTL_MS = INVITATION_TTL_DAYS * DAY_MS;
 
-/** The expiry stamped on a link created at `from`. */
-export function invitationExpiry(from: Date = new Date()): Date {
-  return new Date(from.getTime() + INVITATION_TTL_MS);
+/**
+ * The expiry stamped on a link created at `from`. Only the demo seed passes `ttlDays`;
+ * links created in the app always get INVITATION_TTL_DAYS.
+ */
+export function invitationExpiry(
+  from: Date = new Date(),
+  ttlDays: number = INVITATION_TTL_DAYS,
+): Date {
+  return new Date(from.getTime() + ttlDays * DAY_MS);
 }
 
 /**

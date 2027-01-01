@@ -4,12 +4,15 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 
 import { parseCalendarDate } from '@/lib/dates';
+import { createInvitationToken } from '@/lib/invitation-token';
+import { invitationExpiry } from '@/lib/invitations';
 import { uuidSchema } from '@/lib/validations/board';
 
 import {
   DEMO_BOARD_DESCRIPTION,
   DEMO_BOARD_TITLE,
   DEMO_COLUMNS,
+  DEMO_INVITE_TTL_DAYS,
   addCalendarDays,
 } from './demo-board';
 
@@ -23,7 +26,13 @@ export class SeedError extends Error {}
 export type SeedTarget = { email: string } | { userId: string };
 
 export type SeedResult =
-  | { status: 'created'; boardId: string; columnCount: number; taskCount: number }
+  | {
+      status: 'created';
+      boardId: string;
+      columnCount: number;
+      taskCount: number;
+      invite: { token: string; expiresAt: Date };
+    }
   | { status: 'exists'; boardId: string };
 
 /** Throws SeedError unless env.ALLOW_DEMO_SEED === '1' exactly. */
@@ -99,7 +108,7 @@ async function resolveProfileId(db: PrismaClient, target: SeedTarget): Promise<s
 }
 
 /**
- * Creates the demo board for an existing user. INSERTS ONLY: it never updates or deletes a
+ * Creates the demo board, and a long-lived Editor invite link to it, for an existing user. INSERTS ONLY: it never updates or deletes a
  * row, and a user who already has a board with the demo title is left untouched.
  * `today` is the `YYYY-MM-DD` day the due dates are offset from.
  */
@@ -209,11 +218,22 @@ export async function seedDemoBoard(
         ],
       });
 
+      // Created with the board, so a repeat run still writes nothing. Like the rest of the seed
+      // it records no analytics event (`invite_link_created`).
+      const invite = {
+        token: createInvitationToken(),
+        expiresAt: invitationExpiry(new Date(start), DEMO_INVITE_TTL_DAYS),
+      };
+      await tx.invitation.create({
+        data: { boardId: board.id, role: 'EDITOR', invitedBy: profileId, ...invite },
+      });
+
       return {
         status: 'created',
         boardId: board.id,
         columnCount: columnIds.length,
         taskCount: tasks.length,
+        invite,
       };
     },
     { maxWait: 10_000, timeout: 30_000 },

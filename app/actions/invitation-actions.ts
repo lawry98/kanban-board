@@ -1,7 +1,5 @@
 'use server';
 
-import { randomBytes } from 'node:crypto';
-
 import { revalidatePath } from 'next/cache';
 
 import { prisma } from '@/lib/prisma';
@@ -14,6 +12,7 @@ import {
   requireBoardAccess,
   toActionError,
 } from '@/lib/auth/require-access';
+import { createInvitationToken } from '@/lib/invitation-token';
 import {
   activeInvitationWhere,
   invitationEmailMatches,
@@ -26,9 +25,6 @@ import { createInvitationSchema, invitableRoleSchema } from '@/lib/validations/i
 import { Prisma } from '@prisma/client';
 import type { ActionResult } from '@/lib/auth/require-access';
 import type { Invitation } from '@prisma/client';
-
-/** Length of the raw entropy behind an invite token, before base64url encoding. */
-const TOKEN_BYTES = 24;
 
 /**
  * Creates a shareable, revocable invite link scoped to a role. Owner-only.
@@ -50,7 +46,7 @@ export async function createInvitation(
         boardId: id,
         role,
         email: email ?? null,
-        token: randomBytes(TOKEN_BYTES).toString('base64url'),
+        token: createInvitationToken(),
         invitedBy: user.id,
         expiresAt: invitationExpiry(),
       },
