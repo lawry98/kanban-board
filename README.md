@@ -11,12 +11,12 @@ Built with Next.js 16 (App Router), TypeScript, Prisma 7, and Supabase (Postgres
 <!-- TODO: replace the two placeholders below once the app is deployed and the invite link exists. -->
 
 - App: `https://YOUR-APP.vercel.app` _(placeholder — replace after first deploy)_
-- Demo invite link: `https://YOUR-APP.vercel.app/join/YOUR-INVITE-TOKEN` _(placeholder — replace with the Editor link from the maintainer steps below)_
+- Demo invite link: `https://YOUR-APP.vercel.app/join/YOUR-INVITE-TOKEN` _(placeholder — replace with the Editor link from the maintainer steps below; invite links expire after 7 days)_
 
 ### How a reviewer gets in
 
 1. Open the app and create an account at `/register` (name, email, password), or use **Continue with GitHub**. The demo does not send confirmation emails: you are signed in straight away and land on `/boards`, or back on the invite if you came from it.
-2. Open the demo invite link and click **Join board**. You join "Demo — Website Launch" as an **Editor**. Opening the link while signed out also works: it offers **Sign in** and **Create an account** and brings you back to the invite. Prefer your own data? Skip the link and create a board from `/boards`.
+2. Open the demo invite link and click **Join board**. You join "Demo — Website Launch" as an **Editor**. Opening the link while signed out also works: it offers **Sign in** and **Create an account** and brings you back to the invite. If it says "Invite link no longer valid", ask the maintainer for a fresh one. Prefer your own data? Skip the link and create a board from `/boards`.
 3. Open the board in two browser windows (a private window signed in as a second account shows it best). Move a card or edit a task in one; the other updates within a second or two.
 
 The demo board is shared by every reviewer. Edits are last-write-wins: if two people change the same field, the later save overwrites the earlier one, and you may find cards moved or renamed by someone else.
@@ -31,7 +31,7 @@ The demo board is shared by every reviewer. Edits are last-write-wins: if two pe
    DATABASE_URL='<production pooler URL>' ALLOW_DEMO_SEED=1 pnpm db:seed --email <your email>
    ```
    An inline `DATABASE_URL=…` lands in your shell history. To avoid that, `export` it first from a file or a password manager and drop the inline value; `unset DATABASE_URL` afterwards, or later commands in that shell hit production. Or prefix the command with a space, if your shell ignores such lines (zsh `setopt HIST_IGNORE_SPACE`, bash `HISTCONTROL=ignorespace`).
-3. Open "Demo — Website Launch", click **Share**, stay on the **Invite link** tab, leave the role on **Editor — can create and edit tasks**, and click **Create link**. Copy the link with the copy icon and paste it into this README. The link is public by design, so anyone who reads this README can join. If someone vandalises the board, revoke the link from the same dialog, reset the board (see [Demo data](#demo-data)) and publish a new link.
+3. Open "Demo — Website Launch", click **Share**, stay on the **Invite link** tab, leave the role on **Editor — can create and edit tasks**, and click **Create link**. Copy the link with the copy icon and paste it into this README. The link is public by design, so anyone who reads this README can join. It stops working 7 days after you create it (`INVITATION_TTL_DAYS` in `lib/invitations.ts`), so create a new one and update this README before you send the demo to anyone. If someone vandalises the board, revoke the link from the same dialog, reset the board (see [Demo data](#demo-data)) and publish a new link.
 
 ## Screenshots
 
@@ -156,15 +156,31 @@ All four run in CI (`.github/workflows/ci.yml`) on push and pull request.
 
 ## Deploy checklist
 
-Target: Vercel, with Supabase for the database and auth. Do these in order.
+Target: Vercel, with Supabase for the database and auth. Do these in order for the first deploy. After that, see [Later releases](#later-releases) and [Rollback](#rollback).
 
-1. **Import the repo** into Vercel as a Next.js project. In the project settings set the Node.js version to **24.x**. The build command stays `pnpm build` (`prisma generate && next build`); it does not run migrations.
-2. **Add environment variables** (Project → Settings → Environment Variables), scoped as below. `NEXT_PUBLIC_*` values are inlined into the bundle at build time, so changing one needs a new deployment.
+1. **Create a production Supabase project**, separate from the one in your `.env.local`, so demo visitors never touch development data.
+   - Note the region you pick. Step 3 puts the Vercel functions next to it, and moving later means migrating to a new project.
+   - In Integrations → Data API → Settings, keep `public` out of **Exposed schemas** and **Automatically expose new tables** off. The migrations already block that API; this is a second layer.
+   - On the Free plan, Supabase pauses a project after about a week without activity, which takes the demo down until you restore it from the dashboard. Free projects also get no automatic backups. Pro removes both limits.
+
+   Source: Supabase docs, [Project pausing](https://supabase.com/docs/guides/platform/free-project-pausing) and [Database backups](https://supabase.com/docs/guides/platform/backups).
+
+2. **Apply migrations** to that database before the first deploy. They include the RLS, grants and Realtime publication setup, without which live sync delivers no events.
+
+   ```bash
+   DIRECT_URL='<production direct URL>' pnpm prisma migrate deploy
+   ```
+
+   The shell-history advice under [the seed command](#maintainer-create-the-demo-board-and-invite-link) applies here too (for `DIRECT_URL`).
+
+   If the direct host (`db.<ref>.supabase.co`) is IPv6-only and your network has no IPv6 route, use the session pooler instead: the same pooler host as `DATABASE_URL`, port 5432, without the query string. `prisma.config.ts` does not override a `DIRECT_URL` that is already set in your shell.
+
+3. **Import the repo** into Vercel as a Next.js project. Importing deploys immediately, so add the environment variables below on the import screen: without the required ones the build fails. `NEXT_PUBLIC_*` values are inlined into the bundle at build time, so changing one needs a new deployment.
 
    | Variable                        | Required | Environments        | Notes                                                                                          |
    | ------------------------------- | -------- | ------------------- | ---------------------------------------------------------------------------------------------- |
    | `DATABASE_URL`                  | Yes      | Production, Preview | Transaction pooler, port 6543, ending `?pgbouncer=true`                                        |
-   | `DIRECT_URL`                    | Yes      | Production, Preview | Port 5432. Read by `prisma.config.ts` during `prisma generate`, so the build needs it defined  |
+   | `DIRECT_URL`                    | No       | None                | Leave it out. Only `prisma migrate` uses it, and you run that from your machine (step 2)       |
    | `NEXT_PUBLIC_SUPABASE_URL`      | Yes      | Production, Preview | Inlined at build time                                                                          |
    | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Yes      | Production, Preview | Inlined at build time                                                                          |
    | `NEXT_PUBLIC_APP_URL`           | No       | Production          | In `.env.example` but unused by code. Auth redirects and invite links use the browser's origin |
@@ -174,17 +190,14 @@ Target: Vercel, with Supabase for the database and auth. Do these in order.
    | `SENTRY_AUTH_TOKEN`             | No       | Production          | Build time only. Mark it Sensitive. Without it, no source maps are uploaded                    |
    | `SENTRY_ORG`, `SENTRY_PROJECT`  | No       | Production          | Build time only                                                                                |
 
-   Preview deployments read the Preview-scoped values. If those point at the production database, previews read and write production data.
+   Preview deployments read the Preview-scoped values. Point those at the development project; if they point at production, previews read and write production data.
 
-3. **Apply migrations** to the production database before the first deploy, and before any release that adds a migration. They include the RLS, grants and Realtime publication setup, without which live sync delivers no events.
+   Then check the project:
+   - **Region** (Settings → Functions): choose the one closest to the Supabase region, then redeploy. New projects default to Washington, D.C. (`iad1`), and every page and action makes several database round trips.
+   - **Toolchain** (the first build's log): Node 24.x and pnpm 11, as pinned in `package.json`. If Vercel picked another pnpm, add `ENABLE_EXPERIMENTAL_COREPACK=1` as an environment variable and redeploy.
+   - **Build command**: stays `pnpm build` (`prisma generate && next build`). It does not run migrations.
 
-   ```bash
-   DIRECT_URL='<production direct URL>' pnpm prisma migrate deploy
-   ```
-
-   The shell-history advice under [the seed command](#maintainer-create-the-demo-board-and-invite-link) applies here too.
-
-   If the direct host (`db.<ref>.supabase.co`) is IPv6-only and your network has no IPv6 route, use the session pooler instead: the same pooler host as `DATABASE_URL`, port 5432, without the query string. `prisma.config.ts` does not override a `DIRECT_URL` that is already set in your shell.
+   Source: Vercel docs, [Function regions](https://vercel.com/docs/functions/configuring-functions/region) and [Package managers](https://vercel.com/docs/package-managers).
 
 4. **Configure Supabase Auth** (Authentication → URL Configuration):
    - Site URL: `https://<prod-domain>`
@@ -210,7 +223,7 @@ Target: Vercel, with Supabase for the database and auth. Do these in order.
 
    Source: Supabase docs, [Login with GitHub](https://supabase.com/docs/guides/auth/social-login/auth-github).
 
-7. **Deploy**, then set the real URL in the [Live demo](#live-demo) section above.
+7. **Set the real URL** in the [Live demo](#live-demo) section above.
 8. **Create the demo board and invite link.** Sign up on the deployed app, then follow [Maintainer: create the demo board and invite link](#maintainer-create-the-demo-board-and-invite-link).
 9. **Smoke test** on the deployed URL:
    - Sign up at `/register` with a fresh address: you land on `/boards` with no confirmation email.
@@ -218,3 +231,27 @@ Target: Vercel, with Supabase for the database and auth. Do these in order.
    - While signed in, open `/does-not-exist`: the "Page not found" page renders.
    - Open the demo board in two windows and edit a task in one; the other updates.
    - Open the invite link in a private window: it shows the join prompt for the demo board.
+   - With the browser console open, sign in, drag a card and open a task: no Content-Security-Policy violations. The policy is Report-Only, so a violation breaks nothing yet. Once every flow is clean, set `CSP_REPORT_ONLY` to `false` in `lib/csp.ts` to enforce it.
+
+### Later releases
+
+Every push to `main` deploys to production. A ruleset on `main` requires the CI job to pass before a pull request can merge, but nothing applies migrations for you.
+
+1. From the release branch, check for unapplied migrations:
+
+   ```bash
+   DIRECT_URL='<production direct URL>' pnpm prisma migrate status
+   ```
+
+2. If there are any, back up the database first. On the Free plan that means a manual `supabase db dump` ([Supabase guide](https://supabase.com/docs/guides/platform/migrating-within-supabase/backup-restore)).
+3. Apply the migration in the order that keeps the live code working:
+   - **Adds something** (table, nullable column, enum value, index): run `prisma migrate deploy`, then merge.
+   - **Removes, renames or changes the type of something the live code uses**: split it into two releases. Ship code that no longer needs the old shape, then ship the migration.
+4. Merge, wait for the deployment, then repeat the smoke test for the parts you changed. If you touched the schema or Realtime, always include the two-window check.
+
+### Rollback
+
+- **Code:** in Vercel, use [Instant Rollback](https://vercel.com/docs/instant-rollback) on the production deployment. The Hobby plan can only go back to the previous one. Afterwards, pushes to `main` stop going live until you promote a deployment, so revert or fix the change on `main` and promote that build.
+- **Database:** a code rollback does not undo a migration, and Prisma has no down migrations. Added tables, nullable columns and indexes can stay, because the older code ignores them. Be careful with a new enum value: older code may fail on rows that already use it. To undo a migration, write a new migration; never edit an applied one.
+- **Failed migration:** `migrate deploy` refuses to continue until you resolve it. Undo anything it half-applied, run `pnpm prisma migrate resolve --rolled-back <migration name>` with the same `DIRECT_URL`, then fix the cause and run `migrate deploy` again.
+- **Lost data:** restore the dump you took before the release.
