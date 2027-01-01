@@ -90,6 +90,22 @@ function returnIndex(tasks: readonly { position: number }[], placement: TaskPlac
   return Math.min(Math.max(placement.index, first), last);
 }
 
+/** Clears `userId` off every task assigned to them; anything unchanged keeps its reference. */
+function unassignUser(columns: ColumnWithTasks[], userId: string): ColumnWithTasks[] {
+  const isAssigned = (task: TaskWithAssignee) => task.assigneeId === userId;
+  if (!columns.some((col) => col.tasks.some(isAssigned))) return columns;
+  return columns.map((col) =>
+    col.tasks.some(isAssigned)
+      ? {
+          ...col,
+          tasks: col.tasks.map((task) =>
+            isAssigned(task) ? { ...task, assigneeId: null, assignee: null } : task,
+          ),
+        }
+      : col,
+  );
+}
+
 /**
  * Identity reconciliation for `SYNC_STATE`. A realtime refetch deserializes a
  * brand-new object tree, so a naive replace would break every memoized card.
@@ -420,10 +436,14 @@ export function boardReducer(state: BoardState, action: BoardAction): BoardState
     }
 
     case 'REMOVE_MEMBER': {
-      if (!state.members.some((member) => member.id === action.payload.memberId)) return state;
+      // `memberId` is the membership row; tasks point at the user behind it.
+      const removed = state.members.find((member) => member.id === action.payload.memberId);
+      if (!removed) return state;
       return {
         ...state,
-        members: state.members.filter((member) => member.id !== action.payload.memberId),
+        // The server unassigns them in the same transaction as the removal.
+        columns: unassignUser(state.columns, removed.userId),
+        members: state.members.filter((member) => member.id !== removed.id),
       };
     }
 

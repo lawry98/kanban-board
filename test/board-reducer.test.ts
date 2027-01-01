@@ -488,6 +488,79 @@ describe('boardReducer', () => {
       expect(result.members.map((m) => m.id)).toEqual(['m1']);
     });
 
+    describe('REMOVE_MEMBER with assigned tasks', () => {
+      function assign(task: TaskWithAssignee, userId: string): TaskWithAssignee {
+        return {
+          ...task,
+          assigneeId: userId,
+          assignee: { id: userId, fullName: `User ${userId}`, avatarUrl: null },
+        };
+      }
+
+      /** t1 and d1 belong to u2, t2 to u1, t3 to nobody; `idle` holds none of u2's tasks. */
+      function makeAssignedState(): BoardState {
+        const { columns, members, meta } = makeMemberState();
+        const [todo, done] = columns;
+        const [t1, t2, t3] = todo.tasks;
+        return {
+          meta,
+          members,
+          columns: [
+            { ...todo, tasks: [assign(t1, 'u2'), assign(t2, 'u1'), t3] },
+            { ...done, tasks: [assign(done.tasks[0], 'u2')] },
+            { ...makeColumn('idle', ['i1']), tasks: [assign(makeTask('i1', 'idle', 0), 'u1')] },
+          ],
+        };
+      }
+
+      it("clears the assignee on that member's tasks in every column", () => {
+        const state = makeAssignedState();
+
+        // `memberId` is the membership row's id; tasks point at its user.
+        const result = boardReducer(state, {
+          type: 'REMOVE_MEMBER',
+          payload: { memberId: 'm2' },
+        });
+
+        expect(result.columns[0].tasks[0]).toEqual({
+          ...state.columns[0].tasks[0],
+          assigneeId: null,
+          assignee: null,
+        });
+        expect(result.columns[1].tasks[0]).toMatchObject({ assigneeId: null, assignee: null });
+        expect(layout(result)).toEqual(layout(state));
+        expect(state.columns[0].tasks[0].assigneeId).toBe('u2');
+      });
+
+      it('keeps the reference of every task and column it does not change', () => {
+        const state = makeAssignedState();
+
+        const result = boardReducer(state, {
+          type: 'REMOVE_MEMBER',
+          payload: { memberId: 'm2' },
+        });
+
+        expect(result.columns[0].tasks[1]).toBe(state.columns[0].tasks[1]);
+        expect(result.columns[0].tasks[2]).toBe(state.columns[0].tasks[2]);
+        expect(result.columns[2]).toBe(state.columns[2]);
+      });
+
+      it('keeps the columns reference when the member has no tasks', () => {
+        const state: BoardState = {
+          ...makeAssignedState(),
+          members: [...makeMemberState().members, makeMember('m3', 'u3', 'VIEWER')],
+        };
+
+        const result = boardReducer(state, {
+          type: 'REMOVE_MEMBER',
+          payload: { memberId: 'm3' },
+        });
+
+        expect(result.members.map((m) => m.id)).toEqual(['m1', 'm2']);
+        expect(result.columns).toBe(state.columns);
+      });
+    });
+
     it('ADD_MEMBER is a no-op when a sync already holds the member', () => {
       const synced = boardReducer(makeMemberState(), {
         type: 'SYNC_STATE',
